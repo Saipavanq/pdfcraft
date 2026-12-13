@@ -407,6 +407,30 @@ fn imposed_pdf_has_the_sheets_and_honours_comments_and_forms() {
 }
 
 #[test]
+fn imposing_many_pages_keeps_every_page() {
+    // #9628: a 40+ page duplex job reportedly prints only 25 sheets with content. Check the app's
+    // imposition layer hands the spooler every source page, with no 25-page cap.
+    let n = 50;
+    let doc = fixture(n);
+    let out = impose(&doc, &settings((0..n).collect(), Layout::Size(SizeMode::Fit))).unwrap();
+    let printed = Document::open(Arc::new(out.clone())).unwrap();
+    let pages = pdfcraft_model::pages(&printed);
+    assert_eq!(pages.len(), n, "one sheet per source page at 1-up");
+    let all: String = printed
+        .object_numbers()
+        .into_iter()
+        .filter_map(|num| match &*printed.get(ObjRef::new(num, printed.generation(num))) {
+            Object::Stream(s) => s.decoded().ok().map(|b| String::from_utf8_lossy(&b).into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for i in 1..=n {
+        assert!(all.contains(&format!("(Page {i})")), "page {i} survived imposition");
+    }
+}
+
+#[test]
 fn spooler_arguments_and_printer_list() {
     let out = "printer Office_Laser is idle.  enabled since Thu Oct  1 09:00:00 2026\nprinter Label_Writer disabled since …\nsystem default destination: Office_Laser\n";
     assert_eq!(
