@@ -67,6 +67,8 @@ pub use redact_ui::{HiddenDraft, RedactPrefs, SearchDraft as RedactSearchDraft, 
 pub use tab_group::{TabGroup, TabGroupColor, TabGroupId};
 pub mod i18n;
 pub mod viewer_prefs;
+mod window_backdrop;
+pub use window_backdrop::WindowBackdrop;
 // PLAN: the lead adds `mod notices; mod icons; mod brand; mod colour_picker; pub mod fonts;` here, and `pub mod settings;` in app.rs, at combine (L-212).
 
 use pdfcraft_engine::{DocId, Session};
@@ -354,6 +356,11 @@ pub struct PdfCraftApp {
     pub(crate) hotbar: hotbar::Hotbar,
     /// Preferences ▸ Appearance: light, dark, or as the system says.
     pub theme_preference: craft::theme::ModeChoice,
+    pub(crate) window_backdrop: WindowBackdrop,
+    #[cfg(windows)]
+    active_window_backdrop: WindowBackdrop,
+    #[cfg(windows)]
+    set_native_backdrop: Option<Box<dyn FnMut(bool) -> bool>>,
     /// The suite the Appearance page reads its themes from: an in-memory one, as PdfCraft keeps
     /// its own appearance in its settings rather than in the suite's shared selection.
     pub(crate) suite: craft::theme_store::SuiteClient,

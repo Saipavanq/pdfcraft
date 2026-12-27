@@ -24,6 +24,8 @@ impl PdfCraftApp {
             self.set_title_bar_choice(ctx, self.title_bar_choice);
         }
         self.control_before_input(ctx);
+        #[cfg(windows)]
+        self.update_window_backdrop(ctx);
         let typing_refused = std::mem::take(&mut self.typing_refused);
         embed::before_input(ctx, |output| {
             for fired in &output.fired {

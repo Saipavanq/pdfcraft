@@ -7,6 +7,38 @@ use craft::window::policy::{self, TitleBarPref};
 use pdfcraft_engine::DocId;
 
 impl PdfCraftApp {
+    /// Installs the Windows host's compositor hook. It reports whether the requested effect was applied.
+    #[cfg(windows)]
+    pub fn attach_window_backdrop(&mut self, set: impl FnMut(bool) -> bool + 'static) {
+        self.set_native_backdrop = Some(Box::new(set));
+    }
+
+    pub(crate) fn window_backdrop_available(&self) -> bool {
+        #[cfg(windows)]
+        return self.set_native_backdrop.is_some();
+        #[cfg(not(windows))]
+        false
+    }
+
+    pub(crate) fn active_window_backdrop(&self) -> crate::WindowBackdrop {
+        #[cfg(windows)]
+        return self.active_window_backdrop;
+        #[cfg(not(windows))]
+        crate::WindowBackdrop::Solid
+    }
+
+    #[cfg(windows)]
+    pub(super) fn update_window_backdrop(&mut self, ctx: &egui::Context) {
+        use crate::WindowBackdrop::Solid;
+        use craft::theme::Contrast;
+        let high_contrast = craft::ui::runtime::env::system_appearance(ctx).appearance.contrast == Some(Contrast::High);
+        let desired = if self.full_screen() || high_contrast { Solid } else { self.window_backdrop };
+        if let Some(set) = self.set_native_backdrop.as_mut() {
+            let enable = desired != Solid && crate::window_backdrop::theme(desired).is_some();
+            self.active_window_backdrop = if set(enable) && enable { desired } else { Solid };
+        }
+    }
+
     /// Follow Use system title bar at once: the window gets the frame the policy decides for `pref`
     /// (or loses it again), with the native frame forced when the driver needs it. The backend is the
     /// one winit opens by default, as at start-up; the host sends nothing when the decision is

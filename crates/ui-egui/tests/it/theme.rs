@@ -67,6 +67,27 @@ fn assert_theme(h: &mut Harness<'static, PdfCraftApp>, c: &ControlClient, prefer
     assert_eq!(saved_choice(h), choice, "the saved choice follows the preference");
 }
 
+#[test]
+fn saved_backdrop_is_independent_of_the_color_mode_and_requires_a_compositor() {
+    use pdfcraft_ui_egui::settings::PdfCraftSettings;
+
+    let (mut h, c) = harness();
+    for style in ["cool", "warm", "glassy", "frosted"] {
+        let saved: PdfCraftSettings = toml::from_str(&format!("[layout]\ntheme = \"light\"\nwindow_backdrop = \"{style}\"\n")).unwrap();
+        h.state_mut().apply_settings(&saved);
+        assert_theme(&mut h, &c, "Light", "Light");
+        let state = ok(&mut h, &c, "ui.state", json!({}));
+        assert_eq!(state["window_backdrop"], "solid", "the test harness has no compositor");
+        assert_eq!(state["window_backdrop_preference"], style);
+        let restarted = toml::from_str::<PdfCraftSettings>(&toml::to_string(&h.state().settings_snapshot()).unwrap()).unwrap();
+        assert_eq!(restarted.layout.window_backdrop.as_deref(), Some(style));
+    }
+    assert!(call(&mut h, &c, "ui.set", json!({ "key": "window-backdrop", "value": "glassy" })).is_err());
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["window_backdrop_preference"], "frosted");
+    ok(&mut h, &c, "ui.set", json!({ "key": "window-backdrop", "value": "solid" }));
+    assert_eq!(ok(&mut h, &c, "ui.state", json!({}))["window_backdrop_preference"], "solid");
+}
+
 /// A click on the title bar's theme button cycles Light, Dark, System.
 fn click_toolbar(h: &mut Harness<'static, PdfCraftApp>, label: &str) {
     // The button, not the tip that shows while the pointer is still over it from the last click.

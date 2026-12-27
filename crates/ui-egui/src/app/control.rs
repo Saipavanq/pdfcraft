@@ -89,6 +89,14 @@ impl PdfCraftApp {
                 };
                 self.set_theme_preference(preference);
             }
+            ("window-backdrop", _) => {
+                let backdrop = crate::WindowBackdrop::from_name(value).ok_or("window-backdrop must be solid, glassy, frosted, cool, or warm")?;
+                if backdrop != crate::WindowBackdrop::Solid && !self.window_backdrop_available() {
+                    return Err("window backdrop requires Windows 11 and Direct3D 12 composition".into());
+                }
+                self.set_window_backdrop(backdrop);
+                ctx.request_repaint();
+            }
             ("show_page_edge_shadows", _) => {
                 self.show_page_edge_shadows = value.parse::<bool>().map_err(|_| "show_page_edge_shadows must be true or false")?;
             }

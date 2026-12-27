@@ -7,7 +7,7 @@
 //!
 //! View options (applied after the files open; also the seed of the UI control channel):
 //! `--page N  --zoom 150  --layout single|continuous|two-up|two-page  --continuous on|off  --panel comments|bookmarks|pages|fields|layers|attachments|none
-//!  --theme light|dark|system  --language auto|<code>  --mode all|read|edit|convert|sign  --tool <catalogue id>  --left open|closed
+//!  --theme light|dark|system  --window-backdrop solid|glassy|frosted|cool|warm  --language auto|<code>  --mode all|read|edit|convert|sign  --tool <catalogue id>  --left open|closed
 //!  --organize on  --fields on  --dialog properties|shortcuts|about  --palette <query>  --home on
 //!  --cover on|off  --default-layout single|continuous|two-up|two-page  --default-continuous on|off  --default-zoom fit-width|fit-page|<percent>  --always-default-view on|off
 //!  --page-gaps on|off  --default-page-gaps on|off  --recent-files 0..50
@@ -54,6 +54,8 @@ mod profile_root;
 mod reopen;
 mod single_instance;
 mod startup;
+#[cfg(target_os = "windows")]
+mod window_backdrop;
 #[cfg(target_os = "windows")]
 mod window_frame;
 #[cfg(target_os = "windows")]
@@ -591,6 +593,10 @@ fn native_options(integrated: bool, renderer: eframe::Renderer) -> eframe::Nativ
     native.system_font_fallback = false;
     if renderer == eframe::Renderer::Wgpu {
         configure_gpu(&mut native);
+        #[cfg(target_os = "windows")]
+        if window_backdrop::has_composition_surface(&native) {
+            native.viewport = native.viewport.with_transparent(true);
+        }
     }
     native
 }
@@ -762,6 +768,13 @@ fn app_creator<'a>(
             app.borderless_frame = Some(borderless.clone());
             app.window_frame = window_frame::guard(window, borderless);
             set_taskbar_icon(window);
+            if cc.wgpu_render_state.as_ref().is_some_and(|state| state.adapter.get_info().backend == eframe::wgpu::Backend::Dx12)
+                && window_backdrop::supported()
+                && dx12_presentation(eframe::wgpu::Dx12SwapchainKind::from_env()) == eframe::wgpu::Dx12SwapchainKind::DxgiFromVisual
+                && let Some(set) = window_backdrop::controller(window)
+            {
+                app.attach_window_backdrop(set);
+            }
         }
         app.set_startup_update_check(!is_nightly());
         app.printer_source = Some(pdfcraft_ui_egui::system_printers());

@@ -146,6 +146,7 @@ impl PdfCraftApp {
             pinned_folders_collapsed: json_text(&self.pinned.collapsed),
             pinned_tools: Some(self.pinned_tools.clone()),
             theme: Some(self.theme_preference),
+            window_backdrop: Some(self.window_backdrop.name().to_owned()),
             scroll_speed: Some(self.scroll_speed),
             invert_middle_drag: Some(self.invert_middle_drag),
             animation_effects: Some(self.animation_effects),
@@ -374,6 +375,9 @@ impl PdfCraftApp {
         }
         if let Some(preference) = s.theme {
             self.set_theme_preference(preference);
+        }
+        if let Some(backdrop) = s.window_backdrop.as_deref().and_then(crate::WindowBackdrop::from_name) {
+            self.window_backdrop = backdrop;
         }
         if let Some(speed) = s.scroll_speed {
             self.scroll_speed = speed;

@@ -162,6 +162,8 @@ impl crate::PdfCraftApp {
             "palette_open": self.palette_open,
             "theme": format!("{:?}", self.root_env(ctx).resolved(ctx).mode),
             "theme_preference": format!("{:?}", self.theme_preference),
+            "window_backdrop": self.active_window_backdrop().name(),
+            "window_backdrop_preference": self.window_backdrop.name(),
             "show_page_edge_shadows": self.show_page_edge_shadows,
             "rulers": self.show_rulers,
             "language": self.language,

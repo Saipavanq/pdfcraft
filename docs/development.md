@@ -46,6 +46,10 @@ pdfcraft-cli ui --control 4242 --control-token-file /path/to/token state
 `ui.state.comment_tool_pinned` reports the boolean. `ui.set` accepts `true` or `false` and refuses
 other values before changing the preference. This changes interface settings only.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5a53009abec696c5c253ded31963bc2af9cb820e3a4549052e7638ae6d79f2bb -->
+
 ## Interface appearance
 
 Display theme saves System, Light or Dark separately from the palette currently drawn. New
@@ -66,6 +70,38 @@ unsupported appearance backend, no preference, an unknown value or a failed conn
 does not rewrite the saved System choice. The watcher cancels when its window closes; it does not
 reconnect after a session-bus disconnection. Headless UI contexts use their supplied egui input and
 do not contact a desktop session bus. Page and document colours retain their existing behavior.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b8f269faae0ba1506f41b1750e69cb474230368b41ad85ecfefeae4952440bec -->
+
+On Windows 11 version 22H2 or later, **Preferences → Appearance → Window backdrop**
+offers **Solid**, **Glassy**, **Frosted**, **Cool**, and **Warm** when PdfCraft uses the default
+Direct3D 12 composition path. Glassy shows more of the blurred desktop behind the window;
+Frosted uses a denser tint; Cool and Warm add color. The choice is independent of System,
+Light, or Dark and is restored
+when PdfCraft restarts. The PDF page keeps its own colors.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+Windows controls the desktop blur and may replace it with a solid backdrop depending on
+system settings. PdfCraft uses its solid appearance if the backdrop cannot be applied
+or while presenting a document in full screen. OpenGL and the Direct3D 12 HWND swap
+chain use the solid appearance.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:1f39df59114331a5a4531d3ee972f255f2eef6d8b815dbda2caeb1f407c162b9 -->
+
+On a supported Windows desktop, the UI control channel accepts
+`ui.set` with `key=window-backdrop` and `value=solid|glassy|frosted|cool|warm`.
+`ui.state` reports the selection as `window_backdrop_preference` and the applied
+PdfCraft style as `window_backdrop`.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 
 ## Logs

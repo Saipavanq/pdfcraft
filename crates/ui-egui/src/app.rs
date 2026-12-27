@@ -334,6 +334,11 @@ impl PdfCraftApp {
             hotbar: Default::default(),
             // A fresh install follows the desktop's appearance (#1248); saved settings override.
             theme_preference: craft::theme::ModeChoice::System,
+            window_backdrop: Default::default(),
+            #[cfg(windows)]
+            active_window_backdrop: Default::default(),
+            #[cfg(windows)]
+            set_native_backdrop: None,
             suite: craft::theme_store::SuiteClient::memory(),
             reading_colors: Default::default(),
             show_page_edge_shadows: true,
@@ -629,6 +634,10 @@ impl PdfCraftApp {
         if let Ok(theme) = craft::theme::ThemeId::parse("craft.graphite") {
             root.set_theme(theme);
         }
+        #[cfg(windows)]
+        if let Some(theme) = crate::window_backdrop::theme(self.active_window_backdrop) {
+            root = root.library_theme(theme);
+        }
         root.sizes = Arc::clone(sizes);
         // Windows caption buttons and the free title band keep the normal arrow while remaining draggable.
         #[cfg(windows)]
@@ -775,6 +784,19 @@ impl PdfCraftApp {
 }
 
 impl eframe::App for PdfCraftApp {
+    #[cfg(windows)]
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.active_window_backdrop != crate::WindowBackdrop::Solid {
+            [0.0; 4]
+        } else if self.window_backdrop_available() {
+            // The swap chain can composite alpha even when the user's window is solid.
+            visuals.panel_fill.to_normalized_gamma_f32()
+        } else {
+            // Preserve the eframe clear color when the window material is off.
+            egui::Color32::from_rgba_unmultiplied(12, 12, 12, 180).to_normalized_gamma_f32()
+        }
+    }
+
     /// The runtime's fired commands and this frame's root values, before egui reads the input.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // The commands the keys and clicks an agent queued fire here, held to its folders.

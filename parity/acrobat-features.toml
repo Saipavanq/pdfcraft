@@ -1704,6 +1704,18 @@ evidence = ["crates/ui-egui/tests/it/theme.rs::toolbar_and_view_menu_share_three
 notes = "Toolbar and Display theme share three choices and a preference setter; manual choices exit system mode. Every text colour meets WCAG AA (4.5:1) on every surface in both themes; glyphs are pixel-aligned for sharper text at 100–150 % scaling."
 
 [[feature]]
+id = "view.window-backdrop"
+title = "Window backdrops"
+area = "B"
+tier = "P2"
+milestone = "M3"
+status = "shipped"
+commands = []
+tools = []
+evidence = ["crates/ui-egui/tests/it/theme.rs::saved_backdrop_is_independent_of_the_color_mode_and_requires_a_compositor", "crates/ui-egui/src/window_backdrop.rs::text_and_focus_stay_readable_over_light_and_dark_desktops"]
+notes = "Windows 11 build 22621 or later on Direct3D 12 with DirectComposition. Separate from light and dark mode; Solid is the default and the fallback without a working backdrop. Desktop Acrylic supplies blur for Glassy, Frosted, Cool and Warm."
+
+[[feature]]
 id = "view.theme-system"
 title = "Follow the system theme"
 area = "B"

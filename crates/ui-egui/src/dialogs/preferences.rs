@@ -233,6 +233,7 @@ struct PrefsDraft {
     /// The view controls sit in a bar above the document, not in the rail.
     controls_top: bool,
     animation: MotionChoice,
+    window_backdrop: crate::WindowBackdrop,
     reopen_last_session: bool,
     restore_last_view: bool,
     reload_changed_files: bool,
@@ -274,6 +275,7 @@ impl PrefsDraft {
             rail_right: app.rail_side != DockSide::Start,
             controls_top: app.rail_controls_top,
             animation: app.animation_effects,
+            window_backdrop: app.window_backdrop,
             reopen_last_session: app.reopen_last_session,
             restore_last_view: app.restore_last_view,
             reload_changed_files: app.reload_changed_files,
@@ -319,6 +321,7 @@ impl PrefsDraft {
             rail_right: true,
             controls_top: false,
             animation: MotionChoice::System,
+            window_backdrop: Default::default(),
             reopen_last_session: false,
             restore_last_view: true,
             reload_changed_files: true,
@@ -386,6 +389,14 @@ impl PdfCraftApp {
     pub(crate) fn sync_open_show_page_boxes(&mut self) {
         if let Some(prefs) = self.preferences.as_mut() {
             prefs.draft.show_page_boxes = self.show_page_boxes;
+        }
+    }
+
+    /// Apply a control-channel change without discarding open Preferences edits.
+    pub(crate) fn set_window_backdrop(&mut self, style: crate::WindowBackdrop) {
+        self.window_backdrop = style;
+        if let Some(prefs) = self.preferences.as_mut() {
+            prefs.draft.window_backdrop = style;
         }
     }
 
@@ -674,6 +685,9 @@ impl PreferencesModel for Prefs<'_> {
             ("general.secured_notice", PrefValue::Bool(v)) => d.show_secured_notice = v,
             ("general.recent", PrefValue::Int(v)) => d.recent_limit = usize::try_from(v).unwrap_or(0).min(crate::RECENT_FILES_MAX),
             ("general.title_bar", PrefValue::Bool(v)) => d.system_title_bar = v,
+            ("appearance.window_backdrop", PrefValue::Choice(id)) => {
+                d.window_backdrop = crate::WindowBackdrop::from_name(&id).unwrap_or(d.window_backdrop);
+            }
             ("appearance.edge_shadows", PrefValue::Bool(v)) => d.show_page_edge_shadows = v,
             ("view.form_reminder", PrefValue::Bool(v)) => d.show_form_field_reminder = v,
             ("appearance.highlight_fields", PrefValue::Bool(v)) => d.highlight_fields = v,
@@ -817,6 +831,7 @@ impl PreferencesModel for Prefs<'_> {
             "appearance" => {
                 *self.selection = SelectionChange::default();
                 d.show_page_edge_shadows = fresh.show_page_edge_shadows;
+                d.window_backdrop = fresh.window_backdrop;
                 d.reading_colors = fresh.reading_colors;
                 d.custom_reading_colors = fresh.custom_reading_colors;
                 d.highlight_fields = fresh.highlight_fields;
@@ -908,6 +923,10 @@ impl PreferencesDraft for Prefs<'_> {
         crate::side_panels::set_rail_side(self.app, if d.rail_right { DockSide::End } else { DockSide::Start })?;
         self.app.rail_controls_top = d.controls_top;
         self.app.animation_effects = d.animation;
+        if self.app.window_backdrop != d.window_backdrop {
+            self.app.window_backdrop = d.window_backdrop;
+            self.ctx.request_repaint();
+        }
         self.app.reopen_last_session = d.reopen_last_session;
         self.app.restore_last_view = d.restore_last_view;
         self.app.reload_changed_files = d.reload_changed_files;
@@ -1043,10 +1062,24 @@ impl Prefs<'_> {
             RowSpec::new("appearance.reading.line_art", tl!("Change the colour of line art as well as text"), RowKind::Bool(line_art))
                 .enabled(custom),
         ];
-        let display = vec![
+        let mut display = vec![
             RowSpec::new("appearance.edge_shadows", tl!("Show Page Edge Shadows"), RowKind::Bool(d.show_page_edge_shadows)),
             RowSpec::new("appearance.highlight_fields", tl!("Highlight fields"), RowKind::Bool(d.highlight_fields)),
         ];
+        if self.app.window_backdrop_available() {
+            use crate::WindowBackdrop::{Cool, Frosted, Glassy, Solid, Warm};
+            let choices = [(Solid, tl!("Solid")), (Glassy, tl!("Glassy")), (Frosted, tl!("Frosted")), (Cool, tl!("Cool")), (Warm, tl!("Warm"))];
+            let choices = choices.into_iter().map(|(style, label)| Entry::new(style.name(), label)).collect();
+            let help = if d.window_backdrop != Solid && self.app.active_window_backdrop() == Solid {
+                tl!("The window is currently using a solid backdrop.")
+            } else {
+                tl!("Glassy shows more of the blurred desktop. Frosted adds a stronger tint. Cool and Warm add colour.")
+            };
+            display.insert(
+                0,
+                RowSpec::new("appearance.window_backdrop", tl!("Window backdrop"), RowKind::choice(d.window_backdrop.name(), choices)).help(help),
+            );
+        }
         PageSpec::custom("appearance", tl_ctx!("theme", "Appearance"))
             .group(GroupSpec::new(None, display))
             .group(GroupSpec::new(Some(tl!("Reading colours")), reading))
