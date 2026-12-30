@@ -1056,6 +1056,48 @@ impl Metrics {
         Self::from_dict_with_glyphless(doc, font, budget, None)
     }
 
+    /// Estimated bytes retained by this font's metrics, including mapping payloads and indexes.
+    /// Use capacity, not length, to include spare collection space. Maps also reserve room for
+    /// empty buckets and control bytes; this is an accounting charge, not allocator telemetry.
+    pub fn retained_bytes(&self) -> usize {
+        fn vec_bytes<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        fn map_bytes<K, V>(m: &HashMap<K, V>) -> usize {
+            m.capacity().saturating_mul((size_of::<(K, V)>() + 1) * 2)
+        }
+        fn spans_bytes<T>(s: &Spans<T>) -> usize {
+            vec_bytes(&s.spans) + vec_bytes(&s.cover)
+        }
+        let codes = match &self.codes {
+            Codes::One | Codes::Two => 0,
+            Codes::Ranges(ranges) => vec_bytes(ranges) + ranges.iter().map(|(_, lo, hi)| lo.capacity() + hi.capacity()).sum::<usize>(),
+        };
+        let u = &self.unicode;
+        [
+            size_of::<Self>(),
+            codes,
+            self.base_font.capacity(),
+            vec_bytes(&self.widths),
+            map_bytes(&self.cid_widths),
+            spans_bytes(&self.cid_ranges),
+            spans_bytes(&self.cid_map),
+            map_bytes(&self.explicit_reverse),
+            vec_bytes(&self.outlined_cids),
+            map_bytes(&u.encoding),
+            u.encoding.values().map(String::capacity).sum::<usize>(),
+            map_bytes(&u.explicit),
+            u.explicit.values().map(|(_, text)| text.capacity()).sum::<usize>(),
+            vec_bytes(&u.ranges),
+            u.ranges.iter().map(|r| size_of_val(&*r.units)).sum::<usize>(),
+            vec_bytes(&u.cover),
+            vec_bytes(&u.low),
+            vec_bytes(&u.explicit_low),
+        ]
+        .into_iter()
+        .fold(0, usize::saturating_add)
+    }
+
     fn from_dict_with_glyphless(doc: &Document, font: &Dict, budget: &mut DecodeBudget, known_glyphless: Option<bool>) -> Self {
         let mut reads = Reads::new(doc, budget);
         let mut m = Self::read_metrics(doc, font, &mut reads);

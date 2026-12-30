@@ -204,7 +204,8 @@ pub fn tags(doc: &Document) -> Vec<TagInfo> {
 
 /// List marked-content references directly owned by an indirect tag.
 /// Returns `ContentLimit` rather than a partial list beyond 65,536 marks or 512 child/reference
-/// levels. Child structure elements do not count as direct marks.
+/// levels, or when the page's font allowance leaves a mark's text unread. Child structure
+/// elements do not count as direct marks.
 pub fn tag_content(doc: &Document, object: ObjRef) -> Result<Vec<TagContentItem>, TagError> {
     let Some(element) = alt::elements(doc).into_iter().find(|e| e.object == object) else { return Err(TagError::NotATag(object)) };
     let pages = pdfcraft_model::pages(doc);
@@ -215,25 +216,21 @@ pub fn tag_content(doc: &Document, object: ObjRef) -> Result<Vec<TagContentItem>
         direct_marks(doc, kids, element.page, &mut seen, &mut marks)?;
     }
     // Each page's content is parsed once, however many of its MCIDs the tag owns.
-    let mut texts: std::collections::HashMap<usize, std::collections::HashMap<i64, String>> = std::collections::HashMap::new();
-    Ok(marks
+    let mut texts = std::collections::HashMap::new();
+    marks
         .into_iter()
         .map(|(page, mcid)| {
             let page = page.and_then(|p| page_index.get(&p).copied());
-            let text = page
-                .and_then(|i| {
-                    let page_texts = match texts.entry(i) {
-                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(pages.get(i).map(|p| crate::headings::mcid_texts(doc, &p.dict)).unwrap_or_default())
-                        }
-                    };
-                    page_texts.get(&mcid).cloned()
-                })
-                .unwrap_or_default();
-            TagContentItem { page, mcid, text }
+            let text = if let Some(i) = page {
+                let page_texts =
+                    texts.entry(i).or_insert_with(|| pages.get(i).map(|p| crate::headings::mcid_texts(doc, &p.dict)).unwrap_or_default());
+                page_texts.get(mcid).map_err(|()| TagError::ContentLimit)?.cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            Ok(TagContentItem { page, mcid, text })
         })
-        .collect())
+        .collect()
 }
 
 /// Bound both graph work and the queued array entries. Following references never uses the

@@ -2,9 +2,10 @@
 //! Bookmarks from Structure turns into bookmarks.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use pdfcraft_content::Matrix;
-use pdfcraft_cos::{Dict, Document, ObjRef, Object};
+use pdfcraft_cos::{DecodeBudget, Dict, Document, ObjRef, Object};
 use pdfcraft_fonts::pdf::Metrics;
 use pdfcraft_model::Page;
 
@@ -37,7 +38,7 @@ struct Walker<'a> {
     seen: HashSet<ObjRef>,
     visits: usize,
     /// Per page: the text each MCID shows (read once per page).
-    texts: HashMap<usize, HashMap<i64, String>>,
+    texts: HashMap<usize, McidTexts>,
     /// What is left of [`MAX_TITLE_SOURCE_BYTES`].
     title_left: usize,
     /// [`Walker::attr`] declined a string the allowance could not hold, since the last reset.
@@ -61,7 +62,7 @@ pub fn headings(doc: &Document) -> Vec<Heading> {
 
 /// [`headings`], and whether headings may be missing from it: there were more than
 /// [`MAX_HEADINGS`], the structure tree nests or branches past the walk's limits, or a heading's
-/// only title source was past the title allowance.
+/// only title source was past the title allowance or a page's font allowance.
 pub fn headings_with_truncation(doc: &Document) -> (Vec<Heading>, bool) {
     let Some(root) = tree_root(doc) else { return (Vec::new(), false) };
     let pages = pdfcraft_model::pages(doc);
@@ -211,15 +212,22 @@ impl Walker<'_> {
                 break;
             }
             let page = p.and_then(|p| self.page_index.get(&p).copied()).unwrap_or(page);
-            if let Some(text) = self.texts_of(page).get(id) {
-                gathered = gathered.saturating_add(text.len()).saturating_add(1);
-                parts.push(text.clone());
+            match self.texts_of(page).get(*id) {
+                Ok(Some(text)) => {
+                    gathered = gathered.saturating_add(text.len()).saturating_add(1);
+                    parts.push(text.clone());
+                }
+                Ok(None) => {}
+                Err(()) => {
+                    self.declined = true;
+                    return None;
+                }
             }
         }
         Some(parts.join(" ")).filter(|t| !t.trim().is_empty())
     }
 
-    fn texts_of(&mut self, page: usize) -> &HashMap<i64, String> {
+    fn texts_of(&mut self, page: usize) -> &McidTexts {
         let (doc, pages) = (self.doc, self.pages);
         self.texts.entry(page).or_insert_with(|| pages.get(page).map(|p| mcid_texts(doc, &p.dict)).unwrap_or_default())
     }
@@ -229,6 +237,23 @@ fn sub(doc: &Document, d: &Dict, key: &[u8]) -> Dict {
     d.get(key).map(|x| doc.resolve(x)).and_then(|x| x.as_dict().cloned()).unwrap_or_default()
 }
 
+/// Aggregate stream decode allowance for fonts selected on one page.
+const MAX_FONT_DECODE_BYTES: usize = 64 << 20;
+/// Retained font metrics per page, apart from the single font under construction.
+const MAX_RETAINED_FONT_BYTES: usize = 64 << 20;
+
+#[derive(Default)]
+pub(crate) struct McidTexts {
+    text: HashMap<i64, String>,
+    limited: HashSet<i64>,
+}
+
+impl McidTexts {
+    pub(crate) fn get(&self, id: i64) -> Result<Option<&String>, ()> {
+        if self.limited.contains(&id) { Err(()) } else { Ok(self.text.get(&id)) }
+    }
+}
+
 /// The text each marked-content id shows on a page (text drawn directly in the page content).
 ///
 /// Word breaks come from where the glyphs are, as on the page: a glyph that starts on another
@@ -236,15 +261,20 @@ fn sub(doc: &Document, d: &Dict, key: &[u8]) -> Dict {
 /// than an em from it, starts a new word (the em is the font size times |`Tz`|; see [`new_word`]).
 /// Text-positioning operators alone don't break words: producers that place every glyph with its
 /// own `Td` (Chromium) would otherwise read as "C h a p t e r".
-pub(crate) fn mcid_texts(doc: &Document, page: &Dict) -> HashMap<i64, String> {
+pub(crate) fn mcid_texts(doc: &Document, page: &Dict) -> McidTexts {
+    mcid_texts_within(doc, page, DecodeBudget::new(MAX_FONT_DECODE_BYTES, 0), MAX_RETAINED_FONT_BYTES)
+}
+
+fn mcid_texts_within(doc: &Document, page: &Dict, mut budget: DecodeBudget, mut retained_left: usize) -> McidTexts {
     let res = sub(doc, page, b"Resources");
     let (fonts, props) = (sub(doc, &res, b"Font"), sub(doc, &res, b"Properties"));
-    let mut metrics: HashMap<Vec<u8>, std::rc::Rc<Metrics>> = HashMap::new();
+    let mut metrics: HashMap<Vec<u8>, Rc<Metrics>> = HashMap::new();
     // Built once per font object, however many resource names alias it.
-    let mut by_font: HashMap<ObjRef, std::rc::Rc<Metrics>> = HashMap::new();
+    let mut by_font: HashMap<ObjRef, Rc<Metrics>> = HashMap::new();
     // The id each open marked-content sequence is in: its own, else the enclosing one's.
     let mut stack: Vec<Option<i64>> = Vec::new();
-    let mut out: HashMap<i64, String> = HashMap::new();
+    let mut out = McidTexts::default();
+    let mut font_limit = false;
     // Where each id's last glyph ended, in user space.
     let mut ends: HashMap<i64, (f64, f64)> = HashMap::new();
     let mut gs = TextState::default();
@@ -292,22 +322,32 @@ pub(crate) fn mcid_texts(doc: &Document, page: &Dict) -> HashMap<i64, String> {
                     && !metrics.contains_key(name)
                 {
                     // Keyed by the object at the end of the reference chain, so names that reach one
-                    // font through different chains share its metrics (the hop limit is resolve's).
+                    // font through different short chains share its metrics.
                     let font = fonts.get(name).and_then(|o| {
-                        let (mut cur, mut last) = (o.clone(), None);
-                        for _ in 0..16 {
-                            let Object::Ref(r) = cur else { break };
-                            last = Some(r);
-                            cur = (*doc.get(r)).clone();
+                        let mut last = o.as_ref()?;
+                        for _ in 1..16 {
+                            let Some(next) = Object::as_ref(&doc.get(last)) else { break };
+                            last = next;
                         }
-                        last
+                        Some(last)
                     });
-                    let built = match font.and_then(|r| by_font.get(&r)) {
-                        Some(m) => Some(m.clone()),
-                        None => {
-                            fonts.get(name).map(|f| doc.resolve(f)).and_then(|f| f.as_dict().map(|d| std::rc::Rc::new(Metrics::from_dict(doc, d))))
+                    let built = font.and_then(|r| by_font.get(&r)).cloned().or_else(|| {
+                        if font_limit {
+                            return None;
                         }
-                    };
+                        let resolved = doc.resolve(fonts.get(name)?);
+                        let m = Metrics::from_dict_within(doc, resolved.as_dict()?, &mut budget);
+                        if !m.past_allowance
+                            && let Some(left) = retained_left.checked_sub(m.retained_bytes())
+                        {
+                            retained_left = left;
+                            return Some(Rc::new(m));
+                        }
+                        // Keep previously admitted metrics; stop constructing new ones after
+                        // refusal so a rejected font cannot trigger another allocation on every Tf.
+                        font_limit = true;
+                        None
+                    });
                     if let Some(m) = built {
                         if let Some(r) = font {
                             by_font.insert(r, m.clone());
@@ -342,7 +382,19 @@ pub(crate) fn mcid_texts(doc: &Document, page: &Dict) -> HashMap<i64, String> {
             _ => {}
         }
         let shows = matches!(op.op.as_slice(), b"Tj" | b"TJ" | b"'" | b"\"");
-        let Some(m) = gs.font.as_ref().and_then(|f| metrics.get(f)).filter(|_| shows) else { continue };
+        if !shows {
+            continue;
+        }
+        let Some(m) = gs.font.as_ref().and_then(|f| metrics.get(f)) else {
+            if font_limit
+                && let Some(id) = id
+                && gs.font.as_ref().is_some_and(|f| fonts.get(f).is_some())
+            {
+                out.limited.insert(id);
+                out.text.remove(&id);
+            }
+            continue;
+        };
         if op.op != b"Tj" && op.op != b"TJ" {
             if op.op == b"\"" {
                 gs.word_spacing = op.num(0).unwrap_or(gs.word_spacing);
@@ -371,10 +423,11 @@ pub(crate) fn mcid_texts(doc: &Document, page: &Dict) -> HashMap<i64, String> {
                 let trm = tm.then(&gs.ctm);
                 // A glyph's text is only built while its id still takes more.
                 if let Some(id) = id
-                    && out.get(&id).is_none_or(|t| t.len() < MAX_TITLE * 4)
+                    && !out.limited.contains(&id)
+                    && out.text.get(&id).is_none_or(|t| t.len() < MAX_TITLE * 4)
                     && let Some(glyph) = m.text_of(code)
                 {
-                    let text = out.entry(id).or_default();
+                    let text = out.text.entry(id).or_default();
                     let breaks = ends.get(&id).is_some_and(|end| new_word(&trm, *end, gs.size, gs.scale));
                     if breaks && !text.is_empty() && !text.ends_with(' ') && !glyph.starts_with(' ') {
                         text.push(' ');
@@ -427,4 +480,44 @@ fn new_word(trm: &Matrix, end: (f64, f64), font_size: f64, horizontal_scale: f64
     let (dx, dy) = back.apply(start.0 - end.0, start.1 - end.1);
     let ahead = if advance < 0.0 { -dx } else { dx };
     !(ahead.is_finite() && dy.is_finite()) || dy.abs() > font_size.abs() * 0.5 || ahead > em * 0.2 || ahead < -em
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{pdf, stream};
+
+    #[test]
+    fn page_shares_font_allowances_and_keeps_cached_fonts_after_refusal() {
+        let cmap = "1 beginbfchar <41> <005A> endbfchar";
+        let font = "<< /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 7 0 R >>";
+        let doc = pdf(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /First 5 0 R /Second 6 0 R /Alias 8 0 R >> >> >>".into(),
+                stream(
+                    "BT /Span <</MCID 0>> BDC /First 12 Tf (A) Tj EMC /Span <</MCID 1>> BDC /Second 12 Tf (A) Tj EMC /Span <</MCID 2>> BDC /Alias 12 Tf (A) Tj EMC ET",
+                ),
+                font.into(),
+                font.into(),
+                stream(cmap),
+                "5 0 R".into(),
+            ],
+            "",
+        );
+        let pages = pdfcraft_model::pages(&doc);
+        let page = &pages[0].dict;
+        let one = Metrics::from_dict(&doc, doc.get(ObjRef::new(5, 0)).as_dict().unwrap()).retained_bytes();
+
+        let full = mcid_texts(&doc, page);
+        assert_eq!(full.get(1).unwrap().map(String::as_str), Some("Z"));
+        for (decoded, retained) in [(cmap.len(), MAX_RETAINED_FONT_BYTES), (MAX_FONT_DECODE_BYTES, one)] {
+            // Either allowance fits the first font, but not a second construction.
+            let text = mcid_texts_within(&doc, page, DecodeBudget::new(decoded, 0), retained);
+            assert_eq!(text.get(0).unwrap().map(String::as_str), Some("Z"));
+            assert_eq!(text.get(1), Err(()));
+            assert_eq!(text.get(2).unwrap().map(String::as_str), Some("Z"));
+        }
+    }
 }
