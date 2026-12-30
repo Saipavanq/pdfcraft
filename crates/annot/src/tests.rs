@@ -3279,6 +3279,47 @@ fn page_walk_reads_a_shared_kids_array_once() {
     assert!(walk.examined <= 10_000, "{} kids entries read", walk.examined);
 }
 
+#[test]
+fn comment_and_link_lists_use_the_first_page_for_an_indirect_array() {
+    let mut doc = fixture();
+    let pages = page_refs(&doc).unwrap();
+    let mut comment = Dict::new();
+    comment.set(b"Subtype".to_vec(), Object::name("Text"));
+    let mut link = Dict::new();
+    link.set(b"Subtype".to_vec(), Object::name("Link"));
+    link.set(b"Rect".to_vec(), Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(12), Object::Int(12)]));
+    let array = doc.add(Object::Array(vec![Object::Null, Object::Dict(comment), Object::Dict(link)]));
+    let alias = doc.add(Object::Ref(array));
+    for (page, target) in [(pages[0], array), (pages[1], alias)] {
+        doc.update_dict(page, |d| d.set(b"Annots".to_vec(), Object::Ref(target))).unwrap();
+    }
+
+    ANNOTS_ENTRIES_COPIED.with(|c| c.set(0));
+    assert_eq!(summaries(&doc).into_iter().map(|s| (s.page, s.index)).collect::<Vec<_>>(), [(0, 1)]);
+    assert_eq!(links::list(&doc).into_iter().map(|l| (l.page, l.index)).collect::<Vec<_>>(), [(0, 2)]);
+    assert_eq!(ANNOTS_ENTRIES_COPIED.with(std::cell::Cell::get), 0);
+}
+
+#[test]
+fn annotation_listing_limit_counts_entries_even_when_they_produce_no_result() {
+    let mut doc = fixture();
+    let pages = page_refs(&doc).unwrap();
+    let mut comment = Dict::new();
+    comment.set(b"Subtype".to_vec(), Object::name("Text"));
+    let mut link = Dict::new();
+    link.set(b"Subtype".to_vec(), Object::name("Link"));
+    link.set(b"Rect".to_vec(), Object::Array(vec![Object::Int(0), Object::Int(0), Object::Int(12), Object::Int(12)]));
+    let entries = vec![Object::Dict(comment), Object::Dict(link)];
+    set_annots(&mut doc, pages[1], entries).unwrap();
+    assert_eq!(summaries(&doc).last().map(|s| (s.page, s.index)), Some((1, 0)));
+    assert_eq!(links::list(&doc).last().map(|l| (l.page, l.index)), Some((1, 1)));
+
+    // Entries on the earlier page consume the scan budget even if none are listed.
+    set_annots(&mut doc, pages[0], vec![Object::Null; 100_000]).unwrap();
+    assert!(summaries(&doc).is_empty());
+    assert!(links::list(&doc).is_empty());
+}
+
 /// Adding many links to a page extends its `/Annots` once, not once per link.
 #[test]
 fn many_links_extend_a_page_annotation_list_once() {

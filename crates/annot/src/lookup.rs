@@ -1,3 +1,5 @@
+use std::{collections::HashSet, sync::Arc};
+
 use super::info::{is_comment_subtype, text_value};
 use super::types::{FLAG_HIDDEN, FLAG_NO_ROTATE, FLAG_NO_VIEW, Shape};
 use super::{AnnotError, Dict, Document, ObjRef, Object, appearance};
@@ -71,6 +73,76 @@ impl Iterator for PageWalk<'_> {
 
 pub(crate) fn page_ref(doc: &Document, page: usize) -> Result<ObjRef, AnnotError> {
     page_refs(doc)?.get(page).copied().ok_or(AnnotError::NoSuchPage(page))
+}
+
+/// Match the whole-document measurement listing limit. Count all entries, even ones
+/// that don't produce a comment or link, before they enter either scan.
+const MAX_SCAN_ENTRIES: usize = 100_000;
+
+enum ScanArray {
+    Inline(Arc<Object>),
+    Indirect(Arc<Object>),
+}
+
+impl ScanArray {
+    fn entries(&self) -> &[Object] {
+        match self {
+            Self::Inline(page) => page.as_dict().and_then(|d| d.get(b"Annots")).and_then(Object::as_array),
+            Self::Indirect(array) => array.as_array(),
+        }
+        .map_or(&[], Vec::as_slice)
+    }
+}
+
+/// Keep the owning object alive so both inline and indirect arrays can be read without
+/// cloning entries. An indirect array belongs to its first page for listing purposes.
+pub(crate) fn scan_annots<'a>(doc: &'a Document, pages: &'a [ObjRef]) -> impl Iterator<Item = (usize, ScanEntries)> + 'a {
+    let mut seen = HashSet::new();
+    let mut remaining = MAX_SCAN_ENTRIES;
+    let mut pages = pages.iter().enumerate();
+    std::iter::from_fn(move || {
+        while remaining > 0 {
+            let (page, &reference) = pages.next()?;
+            let Some(array) = scan_array(doc, reference, &mut seen) else { continue };
+            let count = array.entries().len().min(remaining);
+            remaining -= count;
+            return Some((page, ScanEntries { array, count }));
+        }
+        None
+    })
+}
+
+pub(crate) struct ScanEntries {
+    array: ScanArray,
+    count: usize,
+}
+
+impl AsRef<[Object]> for ScanEntries {
+    fn as_ref(&self) -> &[Object] {
+        &self.array.entries()[..self.count]
+    }
+}
+
+fn scan_array(doc: &Document, page: ObjRef, seen: &mut HashSet<u32>) -> Option<ScanArray> {
+    let owner = doc.get(page);
+    match owner.as_dict()?.get(b"Annots")? {
+        Object::Array(list) if !list.is_empty() => Some(ScanArray::Inline(owner)),
+        Object::Ref(r) => {
+            let mut r = *r;
+            // Match Document::resolve's initial lookup plus 32 hops, but keep the actual
+            // array's identity. A repaired generation can also name the same object number.
+            for _ in 0..=32 {
+                let obj = doc.get(r);
+                match &*obj {
+                    Object::Ref(next) => r = *next,
+                    Object::Array(list) if !list.is_empty() && seen.insert(r.num) => return Some(ScanArray::Indirect(obj)),
+                    _ => return None,
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 /// The entries of a page's `/Annots` (references or inline dictionaries).

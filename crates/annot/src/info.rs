@@ -1,6 +1,6 @@
 use super::create::finite;
 use super::draw::set_appearance;
-use super::lookup::{annot_dict, annot_ref, annotation_flags, annots, drawn_upright, is_fill_sign, page_ref, page_refs};
+use super::lookup::{annot_dict, annot_ref, annotation_flags, annots, drawn_upright, is_fill_sign, page_ref, page_refs, scan_annots};
 use super::modify::{callout_line, callout_text_box, fillable, touch, unlocked};
 use super::text_style;
 use super::types::{BorderShape, FLAG_LOCKED, LineEnding, Meta, NoteIcon, Rgb};
@@ -142,22 +142,25 @@ pub fn is_group_subordinate(d: &Dict) -> bool {
     d.name(b"RT") == Some(b"Group") && d.reference(b"IRT").is_some()
 }
 
-/// Every comment (see [`is_comment_subtype`]), ordered by page and then top edge.
+/// Comments (see [`is_comment_subtype`]), ordered by page and then top edge.
+/// Shared arrays are listed on their first page only, and enumeration stops at the entry limit.
 pub fn summaries(doc: &Document) -> Vec<Summary> {
     let mut out = Vec::new();
     let Ok(pages) = page_refs(doc) else { return out };
-    let lists: Vec<Vec<Object>> = pages.iter().map(|p| annots(doc, *p)).collect();
+    let lists: Vec<_> = scan_annots(doc, &pages).collect();
     // Where each annotation is first listed, so a reply's `/IRT` finds its parent by reference.
     let mut slots: std::collections::HashMap<ObjRef, (usize, usize)> = std::collections::HashMap::new();
-    for (page, list) in lists.iter().enumerate() {
-        for (index, entry) in list.iter().enumerate() {
+    for (page, list) in &lists {
+        let page = *page;
+        for (index, entry) in list.as_ref().iter().enumerate() {
             if let Some(r) = entry.as_ref() {
                 slots.entry(final_ref(doc, r)).or_insert((page, index));
             }
         }
     }
-    for (page, list) in lists.iter().enumerate() {
-        for (index, entry) in list.iter().enumerate() {
+    for (page, list) in &lists {
+        let page = *page;
+        for (index, entry) in list.as_ref().iter().enumerate() {
             let obj = entry.as_ref().map_or_else(|| doc.resolve(entry), |r| doc.get(final_ref(doc, r)));
             let Some(d) = obj.as_dict() else { continue };
             let Some(subtype) = d.name(b"Subtype").map(|s| String::from_utf8_lossy(s).into_owned()) else { continue };
