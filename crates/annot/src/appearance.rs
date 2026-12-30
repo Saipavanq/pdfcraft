@@ -898,9 +898,11 @@ fn finish_appearance(context: &AppearanceContext<'_>, mut drawing: AppearanceDra
     // A restyle regenerates the path and its value together.
     let mut out = drawing.content.into_bytes();
     out.extend(drawing.tail);
-    if let Some(value) = context.dict.get(b"PCMeasureValue").and_then(Object::as_string) {
-        let value = value.to_text();
-        if value.chars().count() <= 256 && matches!(context.subtype, b"Line" | b"PolyLine" | b"Polygon") {
+    if matches!(context.subtype, b"Line" | b"PolyLine" | b"Polygon")
+        && let Some(value) = context.dict.get(b"PCMeasureValue").and_then(Object::as_string)
+    {
+        let value: String = value.text_chars().take(257).collect();
+        if value.chars().count() <= 256 {
             let size = 10.0;
             let x = (context.rect[0] + context.rect[2] - text_width(&value, size)) * 0.5;
             let y = context.rect[3] - 12.0;

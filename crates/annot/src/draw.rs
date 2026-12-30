@@ -135,15 +135,12 @@ const LINK_KEYS: [&[u8]; 5] = [b"P", b"Popup", b"IRT", b"Parent", b"AP"];
 /// arrays, `/Border` may end in a dash array.
 const INLINE_DEPTH: usize = 4;
 
-/// Values [`with_direct_values`] copies out of referenced arrays and dictionaries, or walks
-/// before finding one too large to copy, for one annotation, so a file can't have a large object
-/// copied or scanned for every entry that points at it.
+/// Work allowed when following references for one annotation: one unit per value, plus the
+/// bytes of strings, names and dictionary keys. Oversized references stay unresolved.
 pub(crate) const INLINE_BUDGET: usize = 1 << 16;
 
-/// Values copied or walked for all the annotations one display pass draws
-/// ([`with_missing_appearances_cached`]), so a large object that many annotations point at is
-/// not copied, or scanned and found too large, for each of them without bound. Past it,
-/// references are left as they are.
+/// Work allowed across one display pass ([`with_missing_appearances_cached`]), including
+/// expanded references and the bytes of direct text and style values read by the builder.
 pub(crate) const PASS_BUDGET: usize = 1 << 22;
 
 /// `d` with the references among the values [`appearance::build`] reads followed. Any value may be
@@ -151,43 +148,48 @@ pub(crate) const PASS_BUDGET: usize = 1 << 22;
 /// colour, `/RD`, `/CL`, a `/W` inside `/BS`. The builder reads only direct values (apart from
 /// `/QuadPoints`, which it resolves itself), so it draws from this copy. The entries in
 /// [`LINK_KEYS`] and streams stay references; past [`INLINE_DEPTH`] levels or [`INLINE_BUDGET`]
-/// copied values a reference is left as it is, which the builder treats as unreadable. `d` itself
+/// units of work a reference is left as it is, which the builder treats as unreadable. `d` itself
 /// when nothing is a reference.
 pub(crate) fn with_direct_values<'d>(doc: &Document, d: &'d Dict) -> std::borrow::Cow<'d, Dict> {
     with_direct_values_within(doc, d, &mut INLINE_BUDGET.clone())
 }
 
-/// [`with_direct_values`], copying at most [`INLINE_BUDGET`] values and no more than `pass` has
-/// left, which is reduced by what was copied.
+/// [`with_direct_values`], expanding values only when they fit [`INLINE_BUDGET`] and
+/// the remaining `pass` allowance. Rejected reads can exhaust either allowance.
 pub(crate) fn with_direct_values_within<'d>(doc: &Document, d: &'d Dict, pass: &mut usize) -> std::borrow::Cow<'d, Dict> {
-    let allowed = INLINE_BUDGET.min(*pass);
-    let mut budget = allowed;
+    let mut budget = INLINE_BUDGET;
     let mut out: Option<Dict> = None;
     for (key, value) in d.iter() {
         if LINK_KEYS.contains(&key.as_slice()) {
             continue;
         }
-        if let Some(direct) = direct_value(doc, value, INLINE_DEPTH, &mut budget) {
+        if let Some(direct) = direct_value(doc, value, INLINE_DEPTH, &mut budget, pass) {
             out.get_or_insert_with(|| d.clone()).set(key.clone(), direct);
         }
     }
-    *pass = pass.saturating_sub(allowed.saturating_sub(budget));
     out.map_or(std::borrow::Cow::Borrowed(d), std::borrow::Cow::Owned)
 }
 
-/// The number of values in `o`, counting into its arrays and dictionaries (not through
-/// references, which are charged when followed), or, past `limit`, `Err` with the values it
-/// visited or queued before finding that out (at least one), so a rejected walk is charged too.
+/// String and name payload bytes, without decoding or allocating.
+fn scalar_bytes(o: &Object) -> usize {
+    o.as_string().map_or_else(|| o.as_name().map_or(0, <[u8]>::len), |s| s.bytes.len())
+}
+
+/// The weight of `o`, counting into its arrays and dictionaries (not through
+/// references, which are charged when followed). Past `limit`, return the work already spent
+/// (at least one), including bytes of the scalar where the walk stopped: resolution may already
+/// have parsed those bytes into an owned value, even if expansion never clones it.
 /// Walks at most `limit` values and holds no more than `limit` waiting.
 fn weight(o: &Object, limit: usize) -> Result<usize, usize> {
     let mut count = 0usize;
     let mut stack = vec![o];
     while let Some(o) = stack.pop() {
         let spent = count.saturating_add(stack.len()).max(1);
-        count = match count.checked_add(1).filter(|c| *c <= limit) {
-            Some(c) => c,
-            None => return Err(spent),
-        };
+        let bytes = scalar_bytes(o);
+        count = count.saturating_add(1).saturating_add(bytes);
+        if count > limit {
+            return Err(spent.saturating_add(bytes));
+        }
         let inner = match o {
             Object::Array(items) => items.len(),
             Object::Dict(entries) => entries.len(),
@@ -199,7 +201,18 @@ fn weight(o: &Object, limit: usize) -> Result<usize, usize> {
         }
         match o {
             Object::Array(items) => stack.extend(items.iter()),
-            Object::Dict(entries) => stack.extend(entries.iter().map(|(_, v)| v)),
+            Object::Dict(entries) => {
+                let reserved = stack.len() + inner;
+                for (key, value) in entries.iter() {
+                    // Charge the keys before cloning the dictionary as well.
+                    let next = count.saturating_add(key.len());
+                    if next.saturating_add(reserved) > limit {
+                        return Err(count.saturating_add(stack.len()).saturating_add(key.len()).max(1));
+                    }
+                    count = next;
+                    stack.push(value);
+                }
+            }
             _ => {}
         }
     }
@@ -208,12 +221,13 @@ fn weight(o: &Object, limit: usize) -> Result<usize, usize> {
 
 /// `o` with references followed `depth` levels into arrays and dictionaries, or `None` when there
 /// is nothing to follow (or it may not be: a stream, an over-budget object, a chain of references).
-fn direct_value(doc: &Document, o: &Object, depth: usize, budget: &mut usize) -> Option<Object> {
+fn direct_value(doc: &Document, o: &Object, depth: usize, budget: &mut usize, pass: &mut usize) -> Option<Object> {
     let held;
     let (base, followed) = match o {
         Object::Ref(_) => {
             // A spent budget follows nothing more, not even to find out what is there.
-            if *budget == 0 {
+            let limit = (*budget).min(*pass);
+            if limit == 0 {
                 return None;
             }
             held = doc.resolve(o);
@@ -223,13 +237,13 @@ fn direct_value(doc: &Document, o: &Object, depth: usize, budget: &mut usize) ->
             // Everything copied counts, inner arrays and dictionaries too, and so does the walk
             // that finds an object too large: many references to one would otherwise each walk
             // it again for free.
-            match weight(&held, *budget) {
-                Ok(n) => *budget = budget.checked_sub(n)?,
-                Err(spent) => {
-                    *budget = budget.saturating_sub(spent);
-                    return None;
-                }
-            }
+            let weight = weight(&held, limit);
+            let spent = match weight {
+                Ok(n) | Err(n) => n,
+            };
+            *budget = budget.saturating_sub(spent);
+            *pass = pass.saturating_sub(spent);
+            weight.ok()?;
             (&*held, true)
         }
         other => (other, false),
@@ -239,7 +253,7 @@ fn direct_value(doc: &Document, o: &Object, depth: usize, budget: &mut usize) ->
         Object::Array(items) => {
             let mut changed: Option<Vec<Object>> = None;
             for (i, item) in items.iter().enumerate() {
-                if let Some(direct) = direct_value(doc, item, next, budget) {
+                if let Some(direct) = direct_value(doc, item, next, budget, pass) {
                     let copy = changed.get_or_insert_with(|| items.clone());
                     if let Some(slot) = copy.get_mut(i) {
                         *slot = direct;
@@ -251,7 +265,7 @@ fn direct_value(doc: &Document, o: &Object, depth: usize, budget: &mut usize) ->
         Object::Dict(entries) => {
             let mut changed: Option<Dict> = None;
             for (key, value) in entries.iter() {
-                if let Some(direct) = direct_value(doc, value, next, budget) {
+                if let Some(direct) = direct_value(doc, value, next, budget, pass) {
                     changed.get_or_insert_with(|| entries.clone()).set(key.clone(), direct);
                 }
             }
@@ -266,6 +280,7 @@ fn direct_value(doc: &Document, o: &Object, depth: usize, budget: &mut usize) ->
 #[derive(Clone, Debug)]
 pub(crate) struct Built {
     stream: Stream,
+    stream_bytes: usize,
     /// The first character the standard fonts can't draw (it came out as `?`).
     missing: Option<char>,
     /// A note's or attachment's `/Rect`, as written.
@@ -275,6 +290,20 @@ pub(crate) struct Built {
     markup_rect: Option<[f64; 4]>,
 }
 
+/// Bytes stored in the generated form and its inline resources (for example Thai glyphs).
+/// References to existing streams, such as stamp images, do not add generated bytes.
+fn generated_stream_bytes(stream: &Stream) -> usize {
+    fn object_bytes(o: &Object) -> usize {
+        match o {
+            Object::Stream(stream) => generated_stream_bytes(stream),
+            Object::Array(items) => items.iter().map(object_bytes).fold(0, usize::saturating_add),
+            Object::Dict(dict) => dict.iter().map(|(_, v)| object_bytes(v)).fold(0, usize::saturating_add),
+            _ => 0,
+        }
+    }
+    stream.dict.iter().map(|(_, v)| object_bytes(v)).fold(stream.raw.len(), usize::saturating_add)
+}
+
 impl Built {
     fn new(stream: Stream, direct: &Dict) -> Self {
         let missing = appearance::undrawable_text(direct).map(|(_, c)| c);
@@ -282,7 +311,7 @@ impl Built {
             .then(|| direct.get(b"Rect")?.as_array()?.iter().map(|o| o.as_f64()).collect::<Option<Vec<f64>>>())
             .flatten();
         let markup_rect = appearance::widened_rect(direct, &stream);
-        Built { stream, missing, rect, markup_rect }
+        Built { stream_bytes: generated_stream_bytes(&stream), stream, missing, rect, markup_rect }
     }
 }
 
@@ -290,7 +319,7 @@ impl Built {
 fn apply_appearance(doc: &mut Document, r: ObjRef, d: &Dict, built: Built) -> Result<(), AnnotError> {
     // `missing`: characters the standard fonts can't draw came out as `?`; the annotation is
     // marked with the first.
-    let Built { mut stream, missing, rect, markup_rect } = built;
+    let Built { mut stream, missing, rect, markup_rect, .. } = built;
     // A text box's Thai glyphs are streams of their own.
     pdfcraft_fonts::shaped_text::store_streams(doc, &mut stream.dict);
     let ap = doc.add(Object::Stream(stream));
@@ -347,20 +376,19 @@ impl AppearanceCache {
         *self = Self::default();
     }
 
-    fn get(&mut self, r: ObjRef, crop: Option<[f64; 4]>) -> Option<Built> {
-        let built = self.entries.get(&r).filter(|(drawn_for, _)| *drawn_for == crop)?.1.clone();
+    fn get(&mut self, r: ObjRef, crop: Option<[f64; 4]>) -> Option<&Built> {
+        let (_, built) = self.entries.get(&r).filter(|(drawn_for, _)| *drawn_for == crop)?;
         self.hits += 1;
         Some(built)
     }
 
     fn insert(&mut self, r: ObjRef, crop: Option<[f64; 4]>, built: &Built) {
-        let stream = &built.stream;
         self.builds += 1;
         if self.entries.len() >= 1_000_000 {
             self.clear();
         }
-        if self.bytes.saturating_add(stream.raw.len()) <= Self::MAX_BYTES {
-            self.bytes += stream.raw.len();
+        if self.bytes.saturating_add(built.stream_bytes) <= Self::MAX_BYTES {
+            self.bytes += built.stream_bytes;
             self.entries.insert(r, (crop, built.clone()));
         }
         // Else over budget: keep serving the entries already cached instead of growing.
@@ -377,11 +405,9 @@ impl AppearanceCache {
     }
 }
 
-/// A copy of `doc` in which every annotation without a normal appearance (`/AP /N`) has the one
-/// [`appearance::build`] draws from its dictionary, for displaying the document (`None` when no
-/// annotation needs one). Many files carry comments without appearances (FreeText, Ink, notes,
-/// stamps, …) that viewers draw from the dictionary. `doc` is not changed: saving writes the file
-/// as it was. Links, form fields and pop-ups keep their own handling.
+/// A display copy of `doc` with generated appearances for annotations that lack a normal
+/// appearance (`/AP /N`), within the display budgets (`None` when no appearance is added).
+/// The source document is unchanged. Links, form fields and pop-ups keep their own handling.
 pub fn with_missing_appearances(doc: &Document) -> Option<Document> {
     with_missing_appearances_cached(doc, &mut AppearanceCache::default())
 }
@@ -398,40 +424,67 @@ pub fn with_missing_appearances_cached(doc: &Document, cache: &mut AppearanceCac
     // Pages' visible regions, read once and only when an annotation drawn through its points is.
     let mut crops: Option<std::collections::HashMap<ObjRef, [f64; 4]>> = None;
     let mut budget = PASS_BUDGET;
-    for page in page_refs(doc).ok()? {
+    // The cache caps retained bytes, which does not cap the amount added to a display copy.
+    let mut output = AppearanceCache::MAX_BYTES;
+    'pages: for page in page_refs(doc).ok()? {
         for r in annots(doc, page).iter().filter_map(Object::as_ref) {
             if !seen.insert(r) {
                 continue;
             }
-            let d = annot_dict(doc, r);
-            if matches!(d.name(b"Subtype"), None | Some(b"Link" | b"Widget" | b"Popup")) {
+            let annot = doc.get(r);
+            let Some(d) = annot.as_dict() else { continue };
+            let Some(subtype) = d.name(b"Subtype") else { continue };
+            if matches!(subtype, b"Link" | b"Widget" | b"Popup") {
                 continue;
             }
             let has_normal = d.get(b"AP").is_some_and(|ap| doc.resolve(ap).as_dict().is_some_and(|ap| ap.contains(b"N")));
             if has_normal {
                 continue;
             }
-            let crop = appearance::is_drawn_from_points(&d)
+            let crop = appearance::is_drawn_from_points(d)
                 .then(|| crops.get_or_insert_with(|| pdfcraft_model::pages(doc).iter().map(|p| (p.obj, p.crop(doc))).collect()).get(&page).copied())
                 .flatten();
             if let Some(built) = cache.get(r, crop) {
+                let Some(left) = output.checked_sub(built.stream_bytes) else { break 'pages };
+                output = left;
                 // Fails only when `r` isn't a dictionary, which the cached build ruled out.
-                apply_appearance(copy.get_or_insert_with(|| doc.clone()), r, &d, built).ok();
+                apply_appearance(copy.get_or_insert_with(|| doc.clone()), r, d, built.clone()).ok();
                 continue;
             }
+            // Direct values bypass reference expansion, but still cost decoding, layout and
+            // emission. Check before either builder (including its fallback) reads them.
+            let keys: &[&[u8]] = match subtype {
+                b"FreeText" => &[b"DA", b"DS", b"Contents"],
+                b"Line" => &[b"Contents", b"RC", b"PCMeasureValue"],
+                b"Polygon" | b"PolyLine" => &[b"PCMeasureValue"],
+                b"Stamp" => &[b"Name", b"PCByLine"],
+                b"Text" | b"FileAttachment" => &[b"Name"],
+                b"Redact" => &[b"OverlayText"],
+                _ => &[],
+            };
+            let bytes = keys.iter().filter_map(|key| d.get(key)).map(scalar_bytes).fold(0, usize::saturating_add);
+            if bytes > INLINE_BUDGET || bytes > budget {
+                continue;
+            }
+            budget -= bytes;
             // Another program's stamp gets a drawing for display only (ISO 32000-2 Table 184). Its
             // `/AP`, if any, has no `/N` to keep here.
             let other_stamp = || {
+                if subtype != b"Stamp" {
+                    return None;
+                }
                 let mut bare = d.clone();
                 bare.remove(b"AP");
                 appearance::display_stamp(&bare)
             };
-            let direct = with_direct_values_within(doc, &d, &mut budget);
-            let Some(stream) = build_appearance(doc, &d, &direct, crop).or_else(other_stamp) else { continue };
+            let direct = with_direct_values_within(doc, d, &mut budget);
+            let Some(stream) = build_appearance(doc, d, &direct, crop).or_else(other_stamp) else { continue };
             let built = Built::new(stream, &direct);
+            let Some(left) = output.checked_sub(built.stream_bytes) else { break 'pages };
+            output = left;
             cache.insert(r, crop, &built);
             // Fails only when `r` isn't a dictionary, which the build just ruled out.
-            apply_appearance(copy.get_or_insert_with(|| doc.clone()), r, &d, built).ok();
+            apply_appearance(copy.get_or_insert_with(|| doc.clone()), r, d, built).ok();
         }
     }
     copy

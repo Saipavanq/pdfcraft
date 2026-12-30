@@ -2585,6 +2585,25 @@ fn following_references_is_bounded_per_value_and_per_pass() {
     assert_eq!(copies, crate::draw::PASS_BUDGET / 60_001, "copies stop when the pass budget is spent");
 }
 
+#[test]
+fn referenced_appearance_scalars_spend_their_byte_allowance() {
+    let mut doc = fixture();
+    let byline = Object::String(PdfString::text("By Ada"));
+    let name = Object::name("Approved");
+    for (key, value, len) in [(b"PCByLine".as_slice(), byline, 6), (b"Name".as_slice(), name, 8)] {
+        let shared = doc.add(value.clone());
+        let mut d = Dict::new();
+        d.set(key.to_vec(), Object::Ref(shared));
+        let mut pass = len + 2;
+        let first = crate::draw::with_direct_values_within(&doc, &d, &mut pass);
+        assert_eq!(first.get(key), Some(&value), "a value that fits is read normally");
+        let second = crate::draw::with_direct_values_within(&doc, &d, &mut pass);
+        assert_eq!(second.get(key), Some(&Object::Ref(shared)), "another expansion needs room for the bytes again");
+        assert_eq!(pass, 0, "the rejected payload still counts against the pass");
+        assert_eq!(doc.get(shared).as_ref(), &value, "the source is unchanged");
+    }
+}
+
 /// Finding an object too large to copy costs the walk that found it out: an array of two arrays
 /// of 40,000 numbers that many annotations point at is walked about 40,000 values deep before it
 /// is rejected, and that is charged to the annotation and to the pass, so after a bounded number
