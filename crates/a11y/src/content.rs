@@ -4,12 +4,12 @@
 //! Every sentence a rule here can say is listed in [`crate::WORDINGS`], so interfaces can say it in
 //! their own language; a test in this crate keeps that list complete.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use pdfcraft_cos::{DecodeBudget, Dict, Document, ObjRef, Object};
 use pdfcraft_model::Page;
 
-use crate::{Finding, Rule};
+use crate::{Finding, MAX_FINDINGS, Rule};
 
 /// What the page content holds, per checked page.
 #[derive(Debug, Default)]
@@ -260,7 +260,7 @@ fn annotation_rect(doc: &Document, annot: &Dict) -> Option<[f64; 4]> {
     Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
 }
 
-pub(crate) fn page_rule(doc: &Document, rule: Rule, pages: &[Page], list: &[usize], scan: &Scan, tagged: bool) -> Vec<Finding> {
+pub(crate) fn page_rule(doc: &Document, rule: Rule, pages: &[Page], list: &[usize], scan: &Scan, tagged: bool) -> (Vec<Finding>, usize) {
     let mut out = Vec::new();
     // The annotation objects are shared, never deep-copied: a reference repeated across a page's
     // Annots array (or its pages) must not copy the dictionary each time.
@@ -274,7 +274,7 @@ pub(crate) fn page_rule(doc: &Document, rule: Rule, pages: &[Page], list: &[usiz
     match rule {
         Rule::TaggedContent => {
             if !tagged && !scan.untagged.is_empty() {
-                return doc_finding("The document isn't tagged, so none of its content is");
+                return (doc_finding("The document isn't tagged, so none of its content is"), 1);
             }
             for (p, n) in &scan.untagged {
                 // One item and several items are separate wordings, so a language can agree the
@@ -346,6 +346,9 @@ pub(crate) fn page_rule(doc: &Document, rule: Rule, pages: &[Page], list: &[usiz
         }
         Rule::FieldDescriptions => {
             let mut seen = HashSet::new();
+            let mut tooltips = HashMap::new();
+            let mut oversized_names = HashSet::new();
+            let mut total = 0;
             for &p in list {
                 let Some(page) = pages.get(p) else { continue };
                 for (r, obj) in annots(page) {
@@ -359,32 +362,79 @@ pub(crate) fn page_rule(doc: &Document, rule: Rule, pages: &[Page], list: &[usiz
                     if !seen.insert(field) {
                         continue;
                     }
-                    let fd = doc.get(field).as_dict().cloned().unwrap_or_default();
-                    if text_of(doc, &fd, b"TU").is_none() {
+                    let fd = doc.get(field);
+                    let tooltip = fd.as_dict().and_then(|d| d.get(b"TU"));
+                    let described = match tooltip {
+                        Some(o @ Object::Ref(r)) => *tooltips.entry(*r).or_insert_with(|| has_description(&doc.resolve(o))),
+                        Some(o) => has_description(o),
+                        None => false,
+                    };
+                    if !described {
+                        total += 1;
+                        if out.len() == MAX_FINDINGS {
+                            continue;
+                        }
                         let mut finding = Finding::worded(
                             Some(p),
                             "Field \"{}\" on page {p} has no description (tooltip)",
-                            vec![("{}", full_name(doc, field)), ("{p}", (p + 1).to_string())],
+                            vec![("{}", full_name(doc, field, &mut oversized_names)), ("{p}", (p + 1).to_string())],
                         );
                         finding.bbox = annotation_rect(doc, a);
                         out.push(finding);
                     }
                 }
             }
+            return (out, total);
         }
         _ => {}
     }
-    out
+    let total = out.len();
+    (out, total)
 }
 
-fn full_name(doc: &Document, field: ObjRef) -> String {
+fn has_description(o: &Object) -> bool {
+    o.as_string().is_some_and(|s| s.text_chars().any(|c| !c.is_whitespace()))
+}
+
+// This also bounds aggregate name text to two copies of MAX_FINDINGS * MAX_FIELD_NAME_BYTES:
+// one in the finding's values, one in its formatted message.
+const MAX_FIELD_NAME_BYTES: usize = 4096;
+
+fn full_name(doc: &Document, field: ObjRef, oversized: &mut HashSet<ObjRef>) -> String {
     let mut parts = Vec::new();
     let mut node = Some(field);
+    let mut remaining = MAX_FIELD_NAME_BYTES;
     for _ in 0..64 {
         let Some(r) = node else { break };
-        let Some(d) = doc.get(r).as_dict().cloned() else { break };
-        if let Some(t) = text_of(doc, &d, b"T") {
-            parts.push(t);
+        let obj = doc.get(r);
+        let Some(d) = obj.as_dict() else { break };
+        if let Some(name) = d.get(b"T") {
+            // Resolve only references: resolving a direct string would copy it before the check.
+            let reference = name.as_ref();
+            if reference.is_some_and(|r| oversized.contains(&r)) {
+                return "…".to_owned();
+            }
+            let resolved = reference.map(|_| doc.resolve(name));
+            if let Some(s) = resolved.as_deref().unwrap_or(name).as_string() {
+                // PDF text can expand to three UTF-8 bytes per input byte. Allow for the dot too.
+                let cost = s.bytes.len().saturating_mul(3).saturating_add(1);
+                if cost > remaining {
+                    // A shared oversized string can fall out of the document's cache. Remember
+                    // that it cannot fit any finding so later fields need not load it again.
+                    if cost > MAX_FIELD_NAME_BYTES
+                        && let Some(r) = reference
+                    {
+                        oversized.insert(r);
+                    }
+                    return "…".to_owned();
+                }
+                remaining -= cost;
+                let text = s.to_text();
+                let text = text.trim();
+                if !text.is_empty() {
+                    parts.push(text.to_owned());
+                }
+            }
         }
         node = d.get(b"Parent").and_then(Object::as_ref);
     }
