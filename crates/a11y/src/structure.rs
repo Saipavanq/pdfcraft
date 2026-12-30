@@ -16,7 +16,7 @@ use std::sync::Arc;
 use pdfcraft_cos::{Dict, Document, ObjRef, Object};
 use pdfcraft_model::Page;
 
-use crate::{Finding, MAX_FINDINGS, Rule};
+use crate::{Category, Finding, MAX_FINDINGS, Rule};
 
 /// Why a table's rows are irregular; `{min}` and `{max}` are the narrowest and widest row.
 const IRREGULAR: &str = "rows have between {min} and {max} columns";
@@ -88,6 +88,11 @@ pub(crate) fn is_standard(t: &[u8]) -> bool {
 
 /// Structure nested deeper than this is not read (a guard against absurd trees).
 const MAX_DEPTH: usize = 256;
+
+/// Total source bytes inspected for alternate text in one check.
+pub(super) const MAX_TEXT_BYTES: usize = 32 << 20;
+/// Keep the cache itself bounded even when a document has many small indirect strings.
+const MAX_TEXT_CACHE: usize = 4096;
 
 /// A span (ColSpan or RowSpan) counts as at most this many columns or rows.
 const MAX_SPAN: usize = 10_000;
@@ -216,17 +221,20 @@ pub(crate) fn has_struct_tree(doc: &Document) -> bool {
 }
 
 /// Walks the structure tree in document order, telling `v` about each element.
-fn walk<V: Visitor>(doc: &Document, pages: &[Page], v: &mut V) {
-    let Some(root) = struct_root(doc) else { return };
+/// Returns whether alternate text inspection reached its work limit.
+fn walk<V: Visitor>(doc: &Document, pages: &[Page], v: &mut V, check_text: bool) -> bool {
+    let Some(root) = struct_root(doc) else { return false };
     let role_map = root.as_dict().and_then(|d| d.get(b"RoleMap")).map(|o| doc.resolve(o)).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
     let page_index: HashMap<ObjRef, usize> = pages.iter().enumerate().map(|(i, p)| (p.obj, i)).collect();
-    let mut w = Walker { doc, role_map, page_index, seen: HashSet::new(), frames: Vec::new(), tasks: Vec::new(), opened: 0 };
+    let text = check_text.then(|| TextPresence { remaining: Some(MAX_TEXT_BYTES), indirect: HashMap::new() });
+    let mut w = Walker { doc, role_map, page_index, seen: HashSet::new(), frames: Vec::new(), tasks: Vec::new(), opened: 0, text };
     if root.as_dict().is_some_and(|d| d.contains(b"K")) {
         w.tasks.push(Task::Node { loc: Loc { owner: root, path: vec![Step::K] }, depth: 0, page: None });
     }
     while let Some(task) = w.tasks.pop() {
         w.step(task, v);
     }
+    w.text.is_some_and(|text| text.remaining.is_none())
 }
 
 /// Where a value sits: the object `owner`, reached through `path`. A location holds its owner
@@ -273,6 +281,36 @@ enum Task {
     Close,
 }
 
+struct TextPresence {
+    /// None once a string would take the walk past its allowance.
+    remaining: Option<usize>,
+    indirect: HashMap<ObjRef, bool>,
+}
+
+impl TextPresence {
+    fn has_text(&mut self, doc: &Document, value: Option<&Object>) -> bool {
+        let (Some(value), Some(remaining)) = (value, self.remaining) else { return false };
+        let reference = value.as_ref();
+        if let Some(present) = reference.and_then(|r| self.indirect.get(&r)) {
+            return *present;
+        }
+        // Borrow direct strings: resolving a direct object would clone it before the limit check.
+        let held = reference.map(|_| doc.resolve(value));
+        let Some(s) = held.as_deref().unwrap_or(value).as_string() else { return false };
+        self.remaining = remaining.checked_sub(s.bytes.len());
+        if self.remaining.is_none() {
+            return false;
+        }
+        let present = s.text_chars().any(|c| !c.is_whitespace());
+        if let Some(r) = reference
+            && self.indirect.len() < MAX_TEXT_CACHE
+        {
+            self.indirect.insert(r, present);
+        }
+        present
+    }
+}
+
 /// The state of a walk: what is open, what is still to read and what has been read.
 struct Walker<'a> {
     doc: &'a Document,
@@ -286,6 +324,7 @@ struct Walker<'a> {
     tasks: Vec<Task>,
     /// Elements opened so far: the next element's position in document order.
     opened: usize,
+    text: Option<TextPresence>,
 }
 
 impl Walker<'_> {
@@ -353,7 +392,7 @@ impl Walker<'_> {
         }
         let Some(s) = d.name(b"S") else { return };
         let page = self.page_of(d).or(page);
-        let alt = self.has_text(d, b"Alt") || self.has_text(d, b"ActualText");
+        let alt = self.text.as_mut().is_some_and(|text| text.has_text(self.doc, d.get(b"Alt")) || text.has_text(self.doc, d.get(b"ActualText")));
         let ty = self.standard(s);
         let kind = kind_of(&ty);
         let attrs = if matches!(kind, Kind::Table | Kind::Td | Kind::Th) { self.attr_dicts(d) } else { Vec::new() };
@@ -403,11 +442,6 @@ impl Walker<'_> {
 
     fn page_of(&self, d: &Dict) -> Option<usize> {
         d.get(b"Pg").and_then(Object::as_ref).and_then(|r| self.page_index.get(&r).copied())
-    }
-
-    /// Whether `key` holds a string with some text in it.
-    fn has_text(&self, d: &Dict, key: &[u8]) -> bool {
-        d.get(key).map(|o| self.doc.resolve(o)).and_then(|o| o.as_string().map(|s| !s.to_text().trim().is_empty())).unwrap_or(false)
     }
 
     /// The standard type of `ty`, following the role map (a bounded number of steps).
@@ -764,21 +798,44 @@ impl Visitor for Checks {
     }
 }
 
-/// Evaluates the structure rules in `selected` in one walk of the tree. Each rule's result is its
-/// first `MAX_FINDINGS` findings in document order, and the total number of findings.
-pub(crate) fn run(doc: &Document, pages: &[Page], selected: &BTreeSet<Rule>) -> BTreeMap<Rule, (Vec<Finding>, usize)> {
+#[derive(Default)]
+pub(crate) struct Results {
+    /// Each rule's first findings in document order and its total number of findings.
+    pub rules: BTreeMap<Rule, (Vec<Finding>, usize)>,
+    pub text_incomplete: bool,
+}
+
+/// Evaluates the structure rules in `selected` in one walk of the tree.
+pub(crate) fn run(doc: &Document, pages: &[Page], selected: &BTreeSet<Rule>) -> Results {
     let found: BTreeMap<Rule, Found> = RULES.into_iter().filter(|r| selected.contains(r)).map(|r| (r, Found::default())).collect();
     if found.is_empty() {
-        return BTreeMap::new();
+        return Results::default();
     }
+    let check_text = found.keys().any(|rule| rule.category() == Category::AlternateText);
     let mut checks = Checks { found, heading: 0, tables: Vec::new() };
-    walk(doc, pages, &mut checks);
-    checks.found.into_iter().map(|(rule, found)| (rule, found.into_result())).collect()
+    let text_incomplete = walk(doc, pages, &mut checks, check_text);
+    Results { rules: checks.found.into_iter().map(|(rule, found)| (rule, found.into_result())).collect(), text_incomplete }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pdfcraft_cos::PdfString;
+
+    #[test]
+    fn shared_text_presence_does_not_spend_the_allowance_twice() {
+        let mut doc = Document::new_empty();
+        let blank = PdfString::text("\u{2003}");
+        let mut text = TextPresence { remaining: Some(blank.bytes.len() + 1), indirect: HashMap::new() };
+        let shared = Object::Ref(doc.add(Object::String(blank)));
+        let nonblank = Object::String(PdfString::text("x"));
+
+        assert!(!text.has_text(&doc, Some(&shared)));
+        assert!(!text.has_text(&doc, Some(&shared)));
+        assert!(text.has_text(&doc, Some(&nonblank)));
+        assert!(!text.has_text(&doc, Some(&nonblank)));
+        assert!(!text.has_text(&doc, Some(&shared)));
+    }
 
     /// The column-by-column computation that the check used before it streamed: each row's width,
     /// as the (narrowest, widest) range over the rows. Rows are lists of (ColSpan, RowSpan).

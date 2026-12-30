@@ -836,6 +836,22 @@ fn checked(doc: &Document, rules: &[Rule]) -> Report {
 }
 
 #[test]
+fn text_limit_requires_manual_alt_checks_but_headings_are_still_checked() {
+    use pdfcraft_cos::{ObjRef, PdfString};
+
+    let mut doc = structure_doc(&["<< /S /Document /K [<< /S /Figure /ActualText 4 0 R >> << /S /H3 >>] >>".into(), "(A description)".into()]);
+    let rules = [Rule::FiguresAltText, Rule::HeadingNesting];
+    assert_eq!(status(&checked(&doc, &rules), Rule::FiguresAltText), Status::Passed);
+
+    doc.set(ObjRef::new(4, 0), Object::String(PdfString::literal(vec![b'x'; structure::MAX_TEXT_BYTES + 1])));
+    let report = checked(&doc, &rules);
+    let alt = report.result(Rule::FiguresAltText).unwrap();
+    assert_eq!(alt.status, Status::Manual);
+    assert!(alt.findings.is_empty());
+    assert_eq!(status(&report, Rule::HeadingNesting), Status::Failed);
+}
+
+#[test]
 fn figures_and_tables_past_the_old_element_cut_off_are_checked() {
     // Five thousand paragraphs, then a figure without alternate text and a table whose second row
     // is narrower than its first.
