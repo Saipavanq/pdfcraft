@@ -14,6 +14,33 @@ pub(super) fn full_save_holds(doc: &Document, secret: &[u8]) -> bool {
 }
 
 #[test]
+fn tiling_pattern_cleanup_preserves_drawn_forms_but_drops_unused_retired_forms() {
+    // Original synthetic vector programs, generated in this test.
+    for (cell, keeps_original) in [(b"0 0 5 5 re f".as_slice(), Some(false)), (b"/TileForm Do".as_slice(), Some(true)), (b"(".as_slice(), None)] {
+        let mut doc = one_page(
+            b"/PageForm Do /Pattern cs /Tile scn 200 200 50 50 re f",
+            "/XObject << /PageForm 7 0 R >> /Pattern << /Tile 8 0 R >>",
+            vec![
+                stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>", b"10 10 12 12 re f 60 60 5 5 re f"),
+                stream("/PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 100 100] /XStep 100 /YStep 100 /Resources 9 0 R", cell),
+                b"<< /XObject << /TileForm 7 0 R >> >>".to_vec(),
+            ],
+        );
+        mark(&mut doc, 0, &[[0.0, 0.0, 30.0, 30.0]], "");
+        if let Some(keeps_original) = keeps_original {
+            assert_eq!(apply(&mut doc, None).unwrap().forms_rewritten, 1);
+            assert!(full_save_holds(&doc, cell), "the surviving pattern cell was lost");
+            assert_eq!(full_save_holds(&doc, b"10 10 12 12 re f"), keeps_original);
+        } else {
+            let before = write_full(&doc, &SaveOptions::default()).unwrap();
+            let result = apply(&mut doc, None);
+            assert!(matches!(result, Err(RedactError::Refused(ref reason)) if reason.contains("which retired XObjects")), "{result:?}");
+            assert_eq!(write_full(&doc, &SaveOptions::default()).unwrap(), before);
+        }
+    }
+}
+
+#[test]
 fn a_redacted_field_listed_in_the_calculation_order_leaves_the_saved_file() {
     let mut doc = one_page(b"", "", vec![]);
     pdfcraft_forms::add_field(&mut doc, 0, [10.0, 50.0, 100.0, 70.0], &pdfcraft_forms::NewField::Text { multiline: false }, Some("ssn")).unwrap();

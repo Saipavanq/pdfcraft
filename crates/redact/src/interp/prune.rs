@@ -474,6 +474,138 @@ fn prune_doomed_xobjects(doc: &Document, content: &[Vec<u8>], xo: &mut Dict, doo
     Ok(pruned)
 }
 
+/// A retained tiling cell can keep a retired XObject alive even when its own paint is safe.
+/// Find cells by full-save reachability, including those owned by appearances or other cells.
+pub(crate) fn unlink_pattern_xobjects(doc: &mut Document, doomed: &[ObjRef]) -> Result<(), RedactError> {
+    if doomed.is_empty() {
+        return Ok(());
+    }
+    let doomed: HashSet<u32> = doomed.iter().map(|r| r.num).collect();
+    let mut budget = DecodeBudget::page();
+    let mut ops_left: usize = 2_000_000;
+    let reachable = pdfcraft_cos::reachable_objects(doc)?;
+    if reachable.is_disjoint(&doomed) {
+        return Ok(());
+    }
+    for (reference, object) in doc.scan_objects_subset(reachable.into_iter().collect()) {
+        let object = object?;
+        let Object::Stream(cell) = &*object else { continue };
+        if cell.dict.get(b"PatternType").and_then(|kind| doc.resolve(kind).as_int()) != Some(1) {
+            continue;
+        }
+        let Some(mut res) = cell.dict.get(b"Resources").and_then(|r| doc.resolve(r).as_dict().cloned()) else { continue };
+        let mut xo = res_dict(doc, &res, b"XObject");
+        let mut unused = HashSet::new();
+        for (name, value) in xo.iter() {
+            if refers_to_doomed(doc, value, &doomed)? {
+                unused.insert(name.clone());
+            }
+        }
+        if unused.is_empty() {
+            continue;
+        }
+        inspect_pattern_uses(doc, object, &res, &xo, &mut unused, &mut budget, &mut ops_left)?;
+        if unused.is_empty() {
+            continue;
+        }
+        for name in unused {
+            xo.remove(&name);
+        }
+        res.set(b"XObject".to_vec(), Object::Dict(xo));
+        // Copy the maps onto this cell, leaving other owners of indirect maps alone.
+        doc.update_dict(reference, |d| d.set(b"Resources".to_vec(), Object::Dict(res)))?;
+    }
+    Ok(())
+}
+
+fn inspect_pattern_uses(
+    doc: &Document,
+    cell: std::sync::Arc<Object>,
+    res: &Dict,
+    xo: &Dict,
+    unused: &mut HashSet<Vec<u8>>,
+    budget: &mut DecodeBudget,
+    ops_left: &mut usize,
+) -> Result<(), RedactError> {
+    let mut seen = HashSet::new();
+    let mut pending = vec![cell];
+    let mut indirect_use = false;
+    let states = res_dict(doc, res, b"ExtGState");
+    while let Some(object) = pending.pop() {
+        let Object::Stream(stream) = &*object else { return Err(uncertain_pattern_use()) };
+        if !budget.enter_form() {
+            return Err(uncertain_pattern_use());
+        }
+        let normalized = crate::pattern_guard::normalized_stream(doc, stream).map_err(|_| uncertain_pattern_use())?;
+        let data = budget.decode_strict(doc, &normalized)?;
+        let mut ops = pdfcraft_content::ops(&data);
+        for op in ops.by_ref() {
+            *ops_left = ops_left.checked_sub(1).ok_or_else(uncertain_pattern_use)?;
+            match op.op.as_slice() {
+                b"Do" => {
+                    let name = op.last_name().ok_or_else(uncertain_pattern_use)?;
+                    unused.remove(name);
+                    if let Some(value) = xo.get(name).filter(|v| v.as_ref().is_some_and(|r| seen.insert(r))) {
+                        match inherited_form(doc, value) {
+                            Ok(form) => pending.extend(form),
+                            Err(_) => indirect_use = true,
+                        }
+                    }
+                }
+                // Glyphs and soft masks can use inherited XObjects. Nested tiling
+                // patterns have independent resources and are checked separately.
+                b"Tj" | b"TJ" | b"'" | b"\"" => indirect_use = true,
+                b"gs"
+                    if op.last_name().and_then(|n| states.get(n)).is_some_and(|state| {
+                        doc.resolve(state).as_dict().is_none_or(|d| d.get(b"SMask").is_some_and(|mask| doc.resolve(mask).as_name() != Some(b"None")))
+                    }) =>
+                {
+                    indirect_use = true
+                }
+                _ => {}
+            }
+        }
+        if ops.skipped() != 0 || ops.ambiguous_images() != 0 {
+            return Err(uncertain_pattern_use());
+        }
+    }
+    if indirect_use && !unused.is_empty() {
+        return Err(uncertain_pattern_use());
+    }
+    Ok(())
+}
+
+/// A drawn XObject either uses an independent scope, inherits this cell's scope, or
+/// cannot be inspected as ordinary PDF content.
+fn inherited_form(doc: &Document, value: &Object) -> Result<Option<std::sync::Arc<Object>>, RedactError> {
+    let object = doc.resolve(value);
+    let Object::Stream(stream) = &*object else { return Err(uncertain_pattern_use()) };
+    let subtype = stream.dict.get(b"Subtype").map(|s| doc.resolve(s));
+    match subtype.as_deref().and_then(Object::as_name) {
+        Some(b"Form") if !stream.dict.contains(b"Ref") && !stream.dict.contains(b"Subtype2") => {
+            Ok(stream.dict.get(b"Resources").is_none_or(|r| doc.resolve(r).as_dict().is_none()).then_some(object))
+        }
+        Some(b"Image") => Ok(None),
+        _ => Err(uncertain_pattern_use()),
+    }
+}
+
+fn refers_to_doomed(doc: &Document, value: &Object, doomed: &HashSet<u32>) -> Result<bool, RedactError> {
+    let mut next = value.as_ref();
+    for _ in 0..MAX_DEPTH {
+        let Some(r) = next else { return Ok(false) };
+        if doomed.contains(&r.num) {
+            return Ok(true);
+        }
+        next = doc.get(r).as_ref().as_ref();
+    }
+    Err(uncertain_pattern_use())
+}
+
+fn uncertain_pattern_use() -> RedactError {
+    RedactError::Refused("could not determine which retired XObjects a tiling pattern still draws".into())
+}
+
 /// The clip that hides everything inside each region: one even-odd clip per region (a big
 /// rectangle with the region cut out), in the current user space. Returns `None` when the CTM
 /// can't be inverted (nothing is painted then anyway).

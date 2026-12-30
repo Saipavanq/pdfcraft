@@ -303,7 +303,7 @@ fn resolved(doc: &Document, value: Option<&Object>) -> Result<Object, PatternPro
     Err(PatternProblem::Limit)
 }
 
-fn normalized_stream(doc: &Document, stream: &Stream) -> Result<Stream, PatternProblem> {
+pub(crate) fn normalized_stream(doc: &Document, stream: &Stream) -> Result<Stream, PatternProblem> {
     if stream.dict.contains(b"F") || stream.dict.contains(b"FFilter") || stream.dict.contains(b"FDecodeParms") || stream.dict.contains(b"DP") {
         return Err(PatternProblem::Unreadable);
     }
