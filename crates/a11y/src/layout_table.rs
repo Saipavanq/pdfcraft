@@ -12,7 +12,11 @@ use crate::alt;
 
 /// The most structure elements one table may have: past it the edit is refused.
 const MAX_ELEMENTS: usize = 100_000;
-/// The deepest nesting of direct (inline) elements followed.
+/// Work across both passes, including repeated visits to the same reference.
+const MAX_VISITS: usize = 1_000_000;
+/// Approximate bytes of owned objects built during an edit, including temporary copies.
+const MAX_COPY_BYTES: usize = 32 << 20;
+/// The deepest nesting of children followed.
 const MAX_DEPTH: usize = 256;
 
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -21,7 +25,7 @@ pub enum LayoutTableError {
     NotATag(ObjRef),
     #[error("the tag is not a table")]
     NotATable,
-    #[error("the table has too many tags, or tags nested too deeply")]
+    #[error("the table is too large or its children are nested too deeply")]
     TooLarge,
     #[error(transparent)]
     Cos(#[from] CosError),
@@ -44,6 +48,8 @@ struct Retag<'a> {
     queue: Vec<ObjRef>,
     /// How many elements changed.
     changed: usize,
+    visits_left: usize,
+    copy_bytes_left: usize,
 }
 
 impl Retag<'_> {
@@ -51,95 +57,162 @@ impl Retag<'_> {
         Some(alt::standard(self.doc, &self.role_map, d.name(b"S")?))
     }
 
+    fn enter(&mut self, depth: usize) -> Result<(), LayoutTableError> {
+        if depth > MAX_DEPTH {
+            return Err(LayoutTableError::TooLarge);
+        }
+        self.visits_left = self.visits_left.checked_sub(1).ok_or(LayoutTableError::TooLarge)?;
+        Ok(())
+    }
+
+    fn charge_copy(&mut self, bytes: usize) -> Result<(), LayoutTableError> {
+        self.copy_bytes_left = self.copy_bytes_left.checked_sub(bytes).ok_or(LayoutTableError::TooLarge)?;
+        Ok(())
+    }
+
+    // Account for deep clones before making them. References themselves are copied without
+    // following them; anything inlined from a reference is charged when it is built.
+    fn charge_object(&mut self, object: &Object, depth: usize) -> Result<(), LayoutTableError> {
+        self.enter(depth)?;
+        self.charge_copy(size_of::<Object>())?;
+        match object {
+            Object::Name(name) => self.charge_copy(name.len())?,
+            Object::String(string) => self.charge_copy(string.bytes.len())?,
+            Object::Array(items) => {
+                for item in items {
+                    self.charge_object(item, depth + 1)?;
+                }
+            }
+            Object::Dict(dict) => self.charge_dict(dict, depth)?,
+            Object::Stream(stream) => {
+                self.charge_copy(stream.raw.len())?;
+                self.charge_dict(&stream.dict, depth)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn charge_dict(&mut self, dict: &Dict, depth: usize) -> Result<(), LayoutTableError> {
+        for (key, value) in dict.iter() {
+            // Include dictionary keys and their lookup index.
+            self.charge_copy(key.len().saturating_add(size_of::<Vec<u8>>()).saturating_mul(2))?;
+            self.charge_object(value, depth + 1)?;
+        }
+        Ok(())
+    }
+
     /// Whether children `k` include structure elements (indirect or direct, also in an indirect
     /// array of children).
-    fn has_tags(&self, k: &Object, depth: usize) -> bool {
-        if depth > MAX_DEPTH {
-            return false;
-        }
-        match k {
-            Object::Array(items) => items.iter().any(|i| self.has_tags(i, depth + 1)),
+    fn has_tags(&mut self, k: &Object, depth: usize) -> Result<bool, LayoutTableError> {
+        self.enter(depth)?;
+        Ok(match k {
+            Object::Array(items) => {
+                for item in items {
+                    if self.has_tags(item, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                false
+            }
             Object::Ref(r) => match &*self.doc.get(*r) {
                 Object::Dict(d) => d.contains(b"S"),
-                array @ Object::Array(_) => self.has_tags(array, depth + 1),
+                array @ Object::Array(_) => self.has_tags(array, depth + 1)?,
                 _ => false,
             },
             Object::Dict(d) => d.contains(b"S"),
             _ => false,
-        }
+        })
     }
 
     /// Element `d` as a block when it is a part of the table (`root`: the table itself), with its
     /// direct children converted the same way and its indirect ones queued; `None` otherwise.
     fn convert(&mut self, d: &Dict, root: bool, depth: usize) -> Result<Option<Dict>, LayoutTableError> {
-        if depth > MAX_DEPTH {
-            return Err(LayoutTableError::TooLarge);
-        }
+        self.enter(depth)?;
         let Some(ty) = self.standard(d) else { return Ok(None) };
-        // As written: a single child is often a reference to it, which must stay one.
-        let kids = d.get(b"K").cloned();
-        let has_tags = kids.as_ref().is_some_and(|k| self.has_tags(k, 0));
+        let kids = d.get(b"K");
+        let has_tags = match kids {
+            Some(k) if matches!(ty.as_slice(), b"TH" | b"TD" | b"Caption") => self.has_tags(k, depth + 1)?,
+            _ => false,
+        };
         let Some(block) = block_type(&ty, has_tags, root) else { return Ok(None) };
+        self.charge_dict(d, 0)?;
+        self.charge_copy(size_of::<Object>() + block.len())?;
         let mut out = d.clone();
         out.set(b"S".to_vec(), Object::name(block));
-        self.drop_table_attributes(&mut out);
+        self.drop_table_attributes(&mut out)?;
         if let Some(kids) = kids {
-            let kids = self.convert_kids(&kids, depth + 1)?;
+            let (kids, _) = self.convert_kids(kids, depth + 1)?;
             out.set(b"K".to_vec(), kids);
         }
         self.changed = self.changed.saturating_add(1);
         Ok(Some(out))
     }
 
-    /// Children `k` with direct table parts converted and indirect elements queued (references
-    /// stay references; an indirect array of children is written out only when a direct table
-    /// part in it changed).
-    fn convert_kids(&mut self, k: &Object, depth: usize) -> Result<Object, LayoutTableError> {
-        if depth > MAX_DEPTH {
-            return Err(LayoutTableError::TooLarge);
-        }
-        Ok(match k {
-            Object::Array(items) => Object::Array(items.iter().map(|i| self.convert_kids(i, depth)).collect::<Result<_, _>>()?),
+    /// Children with direct table parts converted, and whether anything was retagged inline.
+    /// Indirect elements are queued, and an indirect array stays a reference unless it changed.
+    fn convert_kids(&mut self, k: &Object, depth: usize) -> Result<(Object, bool), LayoutTableError> {
+        self.enter(depth)?;
+        match k {
+            Object::Array(items) => {
+                self.charge_copy(size_of::<Object>())?;
+                let mut out = Vec::new();
+                let mut changed = false;
+                for item in items {
+                    let (item, item_changed) = self.convert_kids(item, depth + 1)?;
+                    out.push(item);
+                    changed |= item_changed;
+                }
+                return Ok((Object::Array(out), changed));
+            }
             Object::Ref(r) => match &*self.doc.get(*r) {
-                Object::Dict(d) if d.contains(b"S") => {
-                    self.queue.push(*r);
-                    k.clone()
-                }
+                Object::Dict(d) if d.contains(b"S") => self.queue.push(*r),
                 array @ Object::Array(_) => {
-                    let converted = self.convert_kids(array, depth + 1)?;
-                    if converted == *array { k.clone() } else { converted }
+                    let (converted, changed) = self.convert_kids(array, depth + 1)?;
+                    if changed {
+                        return Ok((converted, true));
+                    }
                 }
-                _ => k.clone(),
+                _ => {}
             },
-            Object::Dict(d) if d.contains(b"S") => match self.convert(d, false, depth)? {
-                Some(block) => Object::Dict(block),
-                None => k.clone(),
-            },
-            _ => k.clone(),
-        })
+            Object::Dict(d) if d.contains(b"S") => {
+                if let Some(block) = self.convert(d, false, depth)? {
+                    return Ok((Object::Dict(block), true));
+                }
+            }
+            _ => {}
+        }
+        self.charge_object(k, depth)?;
+        Ok((k.clone(), false))
     }
 
     /// Remove the Table attribute objects (`/O /Table`) from `d`'s `/A`, keeping the others and
     /// their revision numbers; an `/A` left empty goes.
-    fn drop_table_attributes(&self, d: &mut Dict) {
-        let Some(a) = d.get(b"A").cloned() else { return };
-        let is_table = |o: &Object| self.doc.resolve(o).as_dict().is_some_and(|x| x.name(b"O") == Some(b"Table"));
-        let resolved = self.doc.resolve(&a);
-        let Object::Array(items) = &*resolved else {
-            if is_table(&a) {
+    fn drop_table_attributes(&mut self, d: &mut Dict) -> Result<(), LayoutTableError> {
+        let Some(a) = d.get(b"A") else { return Ok(()) };
+        let doc = self.doc;
+        let is_table = |o: &Object| {
+            let resolved = matches!(o, Object::Ref(_)).then(|| doc.resolve(o));
+            resolved.as_deref().unwrap_or(o).as_dict().is_some_and(|x| x.name(b"O") == Some(b"Table"))
+        };
+        let resolved = matches!(a, Object::Ref(_)).then(|| doc.resolve(a));
+        let Object::Array(items) = resolved.as_deref().unwrap_or(a) else {
+            if is_table(a) {
                 d.remove(b"A");
             }
-            return;
+            return Ok(());
         };
-        let mut kept = Vec::with_capacity(items.len());
+        let mut kept = Vec::new();
         let mut dropping = false;
         for item in items {
+            self.enter(0)?;
             match item {
                 // A revision number goes with the attribute object before it.
                 Object::Int(_) if dropping => {}
                 _ => {
                     dropping = is_table(item);
                     if !dropping {
+                        self.charge_object(item, 0)?;
                         kept.push(item.clone());
                     }
                 }
@@ -150,6 +223,7 @@ impl Retag<'_> {
         } else if kept.len() != items.len() {
             d.set(b"A".to_vec(), Object::Array(kept));
         }
+        Ok(())
     }
 }
 
@@ -161,7 +235,7 @@ pub fn layout_table_to_blocks(doc: &mut Document, table: ObjRef) -> Result<usize
         return Err(LayoutTableError::NotATag(table));
     };
     let role_map = alt::tree_root(doc).and_then(|r| r.get(b"RoleMap").map(|o| doc.resolve(o))).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
-    let mut retag = Retag { doc: &*doc, role_map, queue: Vec::new(), changed: 0 };
+    let mut retag = Retag { doc, role_map, queue: Vec::new(), changed: 0, visits_left: MAX_VISITS, copy_bytes_left: MAX_COPY_BYTES };
     if retag.standard(&element.dict).as_deref() != Some(b"Table".as_slice()) {
         return Err(LayoutTableError::NotATable);
     }
@@ -179,8 +253,9 @@ pub fn layout_table_to_blocks(doc: &mut Document, table: ObjRef) -> Result<usize
         if seen.len() > MAX_ELEMENTS {
             return Err(LayoutTableError::TooLarge);
         }
-        let Some(d) = retag.doc.get(r).as_dict().cloned() else { continue };
-        if let Some(block) = retag.convert(&d, false, 0)? {
+        let obj = retag.doc.get(r);
+        let Some(d) = obj.as_dict() else { continue };
+        if let Some(block) = retag.convert(d, false, 0)? {
             updates.push((r, block));
         }
     }
@@ -355,5 +430,31 @@ mod tests {
             doc("", &["<< /S /Document /K [4 0 R] >>", "<< /S /Table /K [5 0 R 5 0 R] >>", "<< /S /TR /K [6 0 R] >>", "<< /S /TD /K [5 0 R] >>"]);
         assert_eq!(layout_table_to_blocks(&mut d, r(4)), Ok(3));
         assert_eq!((ty(&d, 5), ty(&d, 6)), (b"Div".to_vec(), b"Div".to_vec()));
+    }
+
+    #[test]
+    fn tag_detection_and_conversion_share_the_visit_allowance() {
+        let d = doc("", &["<< /S /Table >>", "[0 1]"]);
+        let kids = Object::Ref(r(4));
+        let mut retag = Retag { doc: &d, role_map: Dict::new(), queue: Vec::new(), changed: 0, visits_left: 6, copy_bytes_left: MAX_COPY_BYTES };
+        assert_eq!(retag.has_tags(&kids, 0), Ok(false));
+        assert_eq!(retag.convert_kids(&kids, 0), Err(LayoutTableError::TooLarge));
+    }
+
+    #[test]
+    fn inlined_cells_charge_their_owned_content() {
+        let d = doc("", &["<< /S /Table >>", "[<< /S /TD /K 0 /Alt (Label) >>]"]);
+        let kids = Object::Ref(r(4));
+        let mut retag =
+            Retag { doc: &d, role_map: Dict::new(), queue: Vec::new(), changed: 0, visits_left: MAX_VISITS, copy_bytes_left: MAX_COPY_BYTES };
+        let allowance = retag.copy_bytes_left;
+        let (converted, changed) = retag.convert_kids(&kids, 0).unwrap();
+        assert!(changed);
+        assert!(matches!(converted, Object::Array(_)));
+
+        // Allow the first inline copy but refuse a second copy from the same source array.
+        retag.copy_bytes_left = allowance - retag.copy_bytes_left;
+        assert!(retag.convert_kids(&kids, 0).is_ok());
+        assert_eq!(retag.convert_kids(&kids, 0), Err(LayoutTableError::TooLarge));
     }
 }
