@@ -491,13 +491,14 @@ fn certified_p1() -> (DigitalId, TrustStore, Vec<u8>) {
 }
 
 /// Add a signature widget to page 3's /Annots (not to /Fields), with value `v` and rectangle
-/// `rect`.
-fn add_sig_widget(doc: &mut Document, v: Option<&[(&[u8], Object)]>, rect: [i64; 4]) {
+/// `rect` and annotation flags `flags`.
+fn add_sig_widget(doc: &mut Document, v: Option<&[(&[u8], Object)]>, rect: [f64; 4], flags: i64) {
     let mut w = Dict::new();
     w.set(b"Type".to_vec(), Object::name("Annot"));
     w.set(b"Subtype".to_vec(), Object::name("Widget"));
     w.set(b"FT".to_vec(), Object::name("Sig"));
-    w.set(b"Rect".to_vec(), Object::Array(rect.map(Object::Int).to_vec()));
+    w.set(b"Rect".to_vec(), Object::Array(rect.map(Object::Real).to_vec()));
+    w.set(b"F".to_vec(), Object::Int(flags));
     w.set(b"P".to_vec(), Object::Ref(ObjRef { num: 3, generation: 0 }));
     if let Some(entries) = v {
         let mut value = Dict::new();
@@ -527,17 +528,28 @@ fn only_an_invisible_document_timestamp_survives_a_no_changes_certification() {
     let approval: &[(&[u8], Object)] = &[(b"Type", Object::name("Sig")), (b"SubFilter", Object::name("adbe.pkcs7.detached"))];
     let timestamp: &[(&[u8], Object)] = &[(b"Type", Object::name("DocTimeStamp")), (b"SubFilter", Object::name("ETSI.RFC3161"))];
     // Each of these breaks the certification: it is a change P=1 does not allow.
-    for (what, v, rect) in [
-        ("visible overlay widget", None, [0, 0, 300, 300]),
-        ("invisible unsigned widget", None, [0, 0, 0, 0]),
-        ("visible approval signature", Some(approval), [0, 0, 300, 300]),
-        ("invisible approval signature", Some(approval), [0, 0, 0, 0]),
-        ("visible widget wearing a timestamp subfilter", Some(timestamp), [0, 0, 300, 300]),
+    let positive = [0.0, 0.0, 300.0, 300.0];
+    let zero = [0.0; 4];
+    for (what, v, rect, flags) in [
+        ("visible overlay widget", None, positive, 0),
+        ("invisible unsigned widget", None, zero, 0),
+        ("visible approval signature", Some(approval), positive, 0),
+        ("invisible approval signature", Some(approval), zero, 0),
+        ("visible widget wearing a timestamp subfilter", Some(timestamp), positive, 0),
+        ("printable timestamp widget with NoView", Some(timestamp), positive, 4 | 32),
+        ("printable timestamp widget with a narrow rectangle", Some(timestamp), [0.0, 0.0, 0.25, 10.0], 4 | 32),
     ] {
-        let edited = edit_after(&signed, |doc| add_sig_widget(doc, v, rect));
+        let edited = edit_after(&signed, |doc| add_sig_widget(doc, v, rect, flags));
         let s = check(&edited);
         assert!(matches!(&s.modification, Modification::Disallowed(k) if k.contains(&kind::SIGNATURE)), "{what}: {:?}", s.modification);
-        assert_ne!(s.status, Status::Valid, "{what}");
+        assert_eq!(s.status, Status::Invalid, "{what}");
+    }
+
+    for (rect, flags) in [(positive, 32), (positive, 2 | 4), (zero, 4)] {
+        let edited = edit_after(&signed, |doc| add_sig_widget(doc, Some(timestamp), rect, flags));
+        let s = check(&edited);
+        assert!(matches!(&s.modification, Modification::Allowed(k) if k.contains(&kind::SIGNATURE)), "{rect:?}, {flags}: {:?}", s.modification);
+        assert_eq!(s.status, Status::Valid, "{rect:?}, {flags}");
     }
 }
 
