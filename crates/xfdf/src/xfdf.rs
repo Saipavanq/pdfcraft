@@ -964,54 +964,39 @@ pub(crate) fn place(doc: &mut Document, page_ref: ObjRef, mut d: Dict) -> Result
         // /BE to squares, circles, polygons and free text), which the outline could not draw.
         d.remove(b"AP");
         d.remove(b"BE");
-        let quads_drawable = d.get(b"QuadPoints").and_then(Object::as_array).is_some_and(|q| {
-            let v: Vec<f64> = q.iter().filter_map(Object::as_f64).filter(|v| v.is_finite()).collect();
+        let rect = rect_strict(doc, d.get(b"Rect"));
+        let mut bounds = rect.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
+        let quads = d.get(b"QuadPoints").and_then(Object::as_array).and_then(|q| {
+            let v: Vec<f64> = q.iter().map(|x| x.as_f64().filter(|v| v.is_finite())).collect::<Option<_>>()?;
             let (quads, rest) = v.as_chunks::<8>();
-            v.len() == q.len() && rest.is_empty() && !quads.is_empty() && quads.iter().all(quad_has_area)
+            (rest.is_empty() && !quads.is_empty() && quads.iter().all(quad_has_area)).then_some(v)
         });
-        if quads_drawable {
-            // The rectangle holds all the mark removes: its review outline is clipped to the
-            // rectangle, so a quad outside it would be removed unseen.
-            let v: Vec<f64> = d.get(b"QuadPoints").and_then(Object::as_array).into_iter().flatten().filter_map(Object::as_f64).collect();
-            let mut r = rect_strict(doc, d.get(b"Rect"))
-                .map_or([f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY], |[x0, y0, x1, y1]| {
-                    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
-                });
-            for [x, y] in v.as_chunks::<2>().0 {
-                r = [r[0].min(*x), r[1].min(*y), r[2].max(*x), r[3].max(*y)];
+        if let Some(quads) = quads {
+            // Apply removes each quad's bounding box. Store those same boxes as rectangular
+            // quads so the generated outline (and any later redraw) shows what Apply uses.
+            let boxes: Vec<f64> =
+                quads.as_chunks::<8>().0.iter().flat_map(|q| pdfcraft_annot::rect_quad(pdfcraft_geom::quad_points::quad_bounds(q))).collect();
+            // Keep /Rect large enough to avoid clipping the outline, including when the
+            // shared quad reader rounds a coordinate outward to the PDF real (f32) grid.
+            for &[x, y] in boxes.as_chunks::<2>().0 {
+                for [x, y] in [[x, y], [f64::from(x as f32), f64::from(y as f32)]] {
+                    if x.is_finite() && y.is_finite() {
+                        bounds = Some(bounds.map_or([x, y, x, y], |[l, b, r, t]| [l.min(x), b.min(y), r.max(x), t.max(y)]));
+                    }
+                }
             }
-            d.set(b"Rect".to_vec(), arr(&r));
+            d.set(b"QuadPoints".to_vec(), arr(&boxes));
+        } else if let Some(r) = bounds {
+            // When the quads cannot be drawn, fall back to the annotation rectangle.
+            d.set(b"QuadPoints".to_vec(), arr(&pdfcraft_annot::rect_quad(r)));
         } else {
-            // Quads the outline can't draw, or any quad that encloses no area, are replaced by the
-            // /Rect's, or dropped when there is no usable /Rect either; such a mark then removes
-            // nothing.
-            match rect_strict(doc, d.get(b"Rect")) {
-                Some([x0, y0, x1, y1]) => {
-                    let (l, r, b, t) = (x0.min(x1), x0.max(x1), y0.min(y1), y0.max(y1));
-                    d.set(b"QuadPoints".to_vec(), arr(&[l, t, r, t, l, b, r, b]));
-                }
-                _ => {
-                    d.remove(b"QuadPoints");
-                }
-            }
+            // With neither usable quads nor a usable rectangle the mark removes nothing.
+            d.remove(b"QuadPoints");
         }
-        // The outline is drawn inside /Rect: it is grown to hold every quad, so the whole area
-        // the mark removes shows (a /Rect with no area would show none of it).
-        let quads: Vec<f64> =
-            d.get(b"QuadPoints").and_then(Object::as_array).map(|q| q.iter().filter_map(Object::as_f64).collect()).unwrap_or_default();
-        if !quads.is_empty() {
-            let rect = rect_strict(doc, d.get(b"Rect"));
-            let start = rect.map(|[x0, y0, x1, y1]| [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
-            let bounds = quads
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .fold(start, |b, [x, y]| Some(b.map_or([*x, *y, *x, *y], |[l, bo, r, t]| [l.min(*x), bo.min(*y), r.max(*x), t.max(*y)])));
-            if let Some(b) = bounds
-                && Some(b) != rect
-            {
-                d.set(b"Rect".to_vec(), arr(&b));
-            }
+        if let Some(b) = bounds
+            && Some(b) != rect
+        {
+            d.set(b"Rect".to_vec(), arr(&b));
         }
     }
     // An appearance the file carries is how the comment looked where it came from, and is kept

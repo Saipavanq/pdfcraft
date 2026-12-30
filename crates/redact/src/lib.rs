@@ -400,19 +400,7 @@ pub(crate) fn marks_checked(doc: &Document) -> (Vec<Mark>, Vec<usize>) {
             if subtype(doc, d).as_deref() != Some(b"Redact") {
                 continue;
             }
-            let mut rects: Vec<[f64; 4]> = quad_points(doc, d)
-                .iter()
-                .map(|q| {
-                    let xs = [q[0], q[2], q[4], q[6]];
-                    let ys = [q[1], q[3], q[5], q[7]];
-                    [
-                        xs.iter().copied().fold(f64::MAX, f64::min),
-                        ys.iter().copied().fold(f64::MAX, f64::min),
-                        xs.iter().copied().fold(f64::MIN, f64::max),
-                        ys.iter().copied().fold(f64::MIN, f64::max),
-                    ]
-                })
-                .collect();
+            let mut rects: Vec<[f64; 4]> = quad_points(doc, d).iter().map(pdfcraft_geom::quad_points::quad_bounds).collect();
             // No usable quad (all absent, malformed or non-finite): the mark's `/Rect`, else it
             // is unreadable and apply refuses it.
             if rects.is_empty()

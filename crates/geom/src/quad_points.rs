@@ -31,6 +31,12 @@ pub fn usable_quads<I: IntoIterator<Item = Option<f64>>>(entries: I) -> Vec<[f64
         .collect()
 }
 
+/// The axis-aligned bounds of a finite quad, as `[left, bottom, right, top]`.
+pub fn quad_bounds(quad: &[f64; 8]) -> [f64; 4] {
+    let [x, y, ..] = *quad;
+    quad.as_chunks::<2>().0.iter().fold([x, y, x, y], |[l, b, r, t], &[x, y]| [l.min(x), b.min(y), r.max(x), t.max(y)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::usable_quads;

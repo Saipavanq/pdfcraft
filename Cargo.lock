@@ -6798,6 +6798,7 @@ dependencies = [
  "pdfcraft-annot",
  "pdfcraft-cos",
  "pdfcraft-forms",
+ "pdfcraft-geom",
  "pdfcraft-model",
  "proptest",
  "thiserror 2.0.21",
