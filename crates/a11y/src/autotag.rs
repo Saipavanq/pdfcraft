@@ -23,6 +23,8 @@ const MAX_OPERATORS: usize = 100_000;
 /// alone let a small file retain a plan for every page. Real documents stay far under these.
 const MAX_TOTAL_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TOTAL_OPERATORS: usize = 2_000_000;
+/// UTF-8 bytes inspected for text evidence across the document, including discarded whitespace.
+const MAX_TOTAL_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TEXT_OBJECTS: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,6 +258,7 @@ fn plan_page(
     index: usize,
     totals: &mut (usize, usize),
     fonts: &mut autotag_roles::Fonts,
+    remaining_text: &mut usize,
 ) -> Result<Plan, AutoTagError> {
     if page.dict.contains(b"StructParents") {
         return Err(unsupported(index, "page already has a structure parent key"));
@@ -340,12 +343,13 @@ fn plan_page(
         return Err(unsupported(index, "unterminated path object"));
     }
     let resources = page_fonts(doc, &page.dict);
-    let evidence = autotag_roles::evidence(doc, fonts, &resources, &parsed.ops, &spans);
+    let evidence = autotag_roles::evidence(doc, fonts, &resources, &parsed.ops, &spans, remaining_text)
+        .map_err(|_| unsupported(index, "the document has too much mapped Unicode text to auto-tag in one edit"))?;
     let frame = Frame { rotation: page.rotation(doc), crop: page.crop(doc) };
     Ok(Plan { page: page.obj, ops: parsed.ops, spans, evidence, artifacts, frame })
 }
 
-fn plan(doc: &Document) -> Result<Vec<Plan>, AutoTagError> {
+fn plan(doc: &Document, mut remaining_text: usize) -> Result<Vec<Plan>, AutoTagError> {
     let root = doc.root().ok_or(AutoTagError::NoCatalog)?;
     let catalog = doc.get(root);
     let catalog = catalog.as_dict().ok_or(AutoTagError::NoCatalog)?;
@@ -364,7 +368,7 @@ fn plan(doc: &Document) -> Result<Vec<Plan>, AutoTagError> {
     let mut totals = (0usize, 0usize);
     let mut fonts = autotag_roles::Fonts::default();
     for (index, page) in pages.iter().enumerate() {
-        let planned = plan_page(doc, page, index, &mut totals, &mut fonts)?;
+        let planned = plan_page(doc, page, index, &mut totals, &mut fonts, &mut remaining_text)?;
         total = total.saturating_add(planned.spans.len());
         out.push(planned);
     }
@@ -448,7 +452,7 @@ fn running(plans: &[Plan]) -> Vec<Vec<Option<Edge>>> {
 /// The running headers, footers and page numbers [`autotag_text`] would mark as artifacts, in page
 /// order. Refuses what `autotag_text` refuses, and changes nothing.
 pub fn running_text(doc: &Document) -> Result<Vec<RunningText>, AutoTagError> {
-    let plans = plan(doc)?;
+    let plans = plan(doc, MAX_TOTAL_TEXT_BYTES)?;
     let mut out = Vec::new();
     for (page, (plan, edges)) in plans.iter().zip(running(&plans)).enumerate() {
         for (evidence, edge) in plan.evidence.iter().zip(edges) {
@@ -518,7 +522,7 @@ fn tag_page(
 /// marked-content IDs are written together. Unsupported operators are refused before any
 /// mutation. On success the caller can use tag-property edits to correct the roles after review.
 pub fn autotag_text(doc: &mut Document) -> Result<AutoTagResult, AutoTagError> {
-    let plans = plan(doc)?;
+    let plans = plan(doc, MAX_TOTAL_TEXT_BYTES)?;
     let running = running(&plans);
     // Running text is left out of the body style and the heading levels, as it is out of the tags.
     let tagged: Vec<Evidence> = plans
@@ -542,4 +546,41 @@ pub fn autotag_text(doc: &mut Document) -> Result<AutoTagResult, AutoTagError> {
     write_structure(&mut next, catalog, root, document, children, numbers, result.pages)?;
     *doc = next;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{pdf, stream};
+
+    #[test]
+    fn mapped_text_budget_counts_full_evidence_across_pages() {
+        let repeats = 90;
+        let page = "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /Resources << /Font << /F1 6 0 R >> >> >>";
+        let doc = pdf(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] >>".into(),
+                page.into(),
+                page.into(),
+                stream(&format!("BT /F1 12 Tf [(a{})] TJ (a) Tj ET", "a".repeat(repeats - 2))),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 7 0 R >>".into(),
+                stream("begincmap 1 beginbfchar <61> <0041002003A9> endbfchar endcmap"),
+            ],
+            "",
+        );
+
+        let page_bytes = "A Ω".len() * repeats;
+        let planned = plan(&doc, 2 * page_bytes).unwrap();
+        for page in planned {
+            let evidence = &page.evidence[0];
+            assert_eq!(evidence.chars, 2 * repeats);
+            assert_eq!(evidence.text, "A Ω".repeat(repeats).chars().take(autotag_roles::MAX_KEPT_CHARS).collect::<String>());
+            assert!(evidence.letters);
+        }
+        let Err(AutoTagError::Unsupported { page: 2, reason }) = plan(&doc, 2 * page_bytes - 1) else {
+            panic!("expected the second page to exceed the shared Unicode budget");
+        };
+        assert!(reason.contains("mapped Unicode text"), "{reason}");
+    }
 }
