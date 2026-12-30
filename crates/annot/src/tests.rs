@@ -535,6 +535,65 @@ fn restyling_a_squiggly_refuses_more_quads_than_the_minimum_vertex_budget_allows
     }
 }
 
+/// Display builds share the read and output allowances, even for QuadPoints that have
+/// not been expanded. A refused drawing still spends the reads it did.
+#[test]
+fn quad_appearances_share_read_and_output_allowances() {
+    use crate::appearance::{QuadBudget, build_on_page_within};
+
+    let mut doc = fixture();
+    let coords = [10.0, 21.0, 110.0, 21.0, 10.0, 20.0, 110.0, 20.0];
+    let array = doc.add(create::num_array(&coords));
+    let mut markup = Dict::from_iter([
+        (b"Subtype".to_vec(), Object::name("Squiggly")),
+        (b"Rect".to_vec(), create::num_array(&[10.0, 20.0, 110.0, 21.0])),
+        (b"QuadPoints".to_vec(), Object::Ref(array)),
+        (b"C".to_vec(), create::num_array(&[1.0, 0.0, 0.0])),
+    ]);
+    let mut redact = markup.clone();
+    redact.set(b"Subtype".to_vec(), Object::name("Redact"));
+    let crop = Some([0.0, 0.0, 200.0, 200.0]);
+
+    // The minimum zigzag fits but the actual one does not. The discarded drawing still
+    // leaves too little read allowance for the next complete annotation.
+    let mut pass = QuadBudget::new(coords.len() + 1, 5);
+    assert!(build_on_page_within(&doc, &markup, crop, &mut pass).is_none());
+    assert!(build_on_page_within(&doc, &redact, crop, &mut pass).is_none());
+
+    // Path vertices are shared between markup and redaction even when reads remain.
+    markup.set(b"Subtype".to_vec(), Object::name("Underline"));
+    let mut pass = QuadBudget::new(100, 5);
+    assert!(build_on_page_within(&doc, &markup, crop, &mut pass).is_some());
+    assert!(build_on_page_within(&doc, &redact, crop, &mut pass).is_none());
+    assert!(build_on_page_within(&doc, &redact, crop, &mut QuadBudget::new(100, 4)).is_some());
+}
+
+/// A budget refusal must also prevent the renderer from drawing a Highlight directly.
+#[test]
+fn display_copy_disables_highlight_fallback_after_quad_budget_refusal() {
+    use crate::appearance::QuadBudget;
+    use crate::draw::with_missing_appearances_within;
+
+    let mut doc = fixture();
+    let coords = [10.0, 21.0, 110.0, 21.0, 10.0, 20.0, 110.0, 20.0];
+    let kind = Markup::Highlight;
+    let idx = add_annotation(&mut doc, &new(0, Shape::TextMarkup { kind, quads: vec![coords] }), &meta("highlight")).unwrap();
+    let (_, r) = crate::lookup::annot_ref(&mut doc, 0, idx).unwrap();
+    let array = doc.add(create::num_array(&coords));
+    doc.update_dict(r, |d| {
+        d.remove(b"AP");
+        d.set(b"QuadPoints".to_vec(), Object::Ref(array));
+    })
+    .unwrap();
+
+    let mut cache = AppearanceCache::default();
+    let display = with_missing_appearances_within(&doc, &mut cache, QuadBudget::new(coords.len(), 100)).unwrap();
+    assert!(!crate::lookup::annot_dict(&display, r).contains(b"QuadPoints"));
+    assert!(crate::lookup::annot_dict(&doc, r).contains(b"QuadPoints"));
+    let display = with_missing_appearances(&doc).unwrap();
+    assert!(crate::lookup::annot_dict(&display, r).contains(b"AP"));
+}
+
 /// A restyle refused for an inline annotation (one too large to redraw, one that can't be drawn,
 /// one locked) must not promote it: no object is added and /Annots is not rewritten.
 #[test]

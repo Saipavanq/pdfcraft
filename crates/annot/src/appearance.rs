@@ -300,16 +300,58 @@ fn nums(d: &Dict, key: &[u8]) -> Option<Vec<f64>> {
     d.get(key)?.as_array()?.iter().map(|o| o.as_f64()).collect()
 }
 
-/// The usable `/QuadPoints` quads, by the rule redaction apply reads them with
-/// ([`pdfcraft_geom::quad_points::usable_quads`]): a malformed or non-finite quad is not drawn (it
-/// would write `NaN` into the stream) and the others still are. The array and its entries are
-/// resolved first, as the other readers resolve them, so an indirect quad is drawn too. `None`
-/// when none is usable.
-fn quads(context: &AppearanceContext<'_>) -> Option<Vec<[f64; 8]>> {
-    let doc = context.doc;
-    let q =
-        pdfcraft_geom::quad_points::usable_quads(doc.resolve(context.dict.get(b"QuadPoints")?).as_array()?.iter().map(|x| doc.resolve(x).as_f64()));
-    (!q.is_empty()).then_some(q)
+/// Work and path vertices available for all new quadrilateral appearances in a display pass.
+pub(crate) struct QuadBudget {
+    reads: usize,
+    vertices: usize,
+}
+
+impl QuadBudget {
+    pub(crate) fn new(reads: usize, vertices: usize) -> Self {
+        Self { reads, vertices }
+    }
+
+    pub(crate) fn unlimited() -> Self {
+        Self::new(usize::MAX, usize::MAX)
+    }
+}
+
+fn charge(left: &mut usize, amount: usize) -> Option<()> {
+    *left = left.checked_sub(amount)?;
+    Some(())
+}
+
+fn with_quad_entries<T>(doc: &Document, source: &Object, reads: &mut usize, use_entries: impl FnOnce(&[Object]) -> Option<T>) -> Option<T> {
+    charge(reads, 1)?;
+    let held;
+    let array = if matches!(source, Object::Ref(_)) {
+        held = doc.resolve(source);
+        held.as_ref()
+    } else {
+        source
+    };
+    let entries = array.as_array()?;
+    charge(reads, entries.len())?;
+    use_entries(entries)
+}
+
+/// Resolve and collect usable quads by the same rule as redaction apply. Charge all entries
+/// before resolving any of them, even if malformed quads or the drawing limit later refuse
+/// the appearance. This also covers arrays left indirect by reference expansion.
+fn quads(doc: &Document, source: &Object, budget: &mut QuadBudget) -> Option<(Vec<[f64; 8]>, usize)> {
+    with_quad_entries(doc, source, &mut budget.reads, |entries| {
+        let q = pdfcraft_geom::quad_points::usable_quads(entries.iter().map(|x| match x {
+            Object::Ref(_) => doc.resolve(x).as_f64(),
+            _ => x.as_f64(),
+        }));
+        (!q.is_empty()).then_some((q, entries.len() / 8))
+    })
+}
+
+/// When there is no appearance, Hayro may read the raw Highlight array and emit a filled path.
+/// Reserve that work as well, even if the builder declined the annotation for another reason.
+pub(crate) fn allow_highlight_fallback(doc: &Document, source: &Object, budget: &mut QuadBudget) -> bool {
+    with_quad_entries(doc, source, &mut budget.reads, |entries| charge(&mut budget.vertices, entries.len() / 8 * 4)).is_some()
 }
 
 /// `/C`-style colour arrays (ISO 32000-2 Table 166): none (transparent), gray, RGB or CMYK.
@@ -619,9 +661,8 @@ fn caret_layout(d: &Dict, rect: [f64; 4]) -> ([f64; 4], Option<(f64, f64, f64)>)
     (caret, Some((caret[2] + gap * scale, caret[1] + size * 0.18, size)))
 }
 
-#[derive(Clone, Copy)]
 struct AppearanceContext<'a> {
-    doc: &'a Document,
+    quads: Vec<[f64; 8]>,
     dict: &'a Dict,
     subtype: &'a [u8],
     rect: [f64; 4],
@@ -668,7 +709,11 @@ pub fn build(doc: &Document, d: &Dict) -> Option<Stream> {
 /// past its `/Rect` is drawn through them as far as the page shows ([`point_reach`]), and its
 /// appearance's `/BBox` says how far ([`widened_rect`]). Without a page it is drawn within `/Rect`.
 pub(crate) fn build_on_page(doc: &Document, d: &Dict, page: Option<[f64; 4]>) -> Option<Stream> {
-    let context = appearance_context(doc, d, page)?;
+    build_on_page_within(doc, d, page, &mut QuadBudget::unlimited())
+}
+
+pub(crate) fn build_on_page_within(doc: &Document, d: &Dict, page: Option<[f64; 4]>, budget: &mut QuadBudget) -> Option<Stream> {
+    let context = appearance_context(doc, d, page, budget)?;
     let drawing = AppearanceDrawing::new(&context);
     match context.subtype {
         b"Text" => return draw_icon(&context, "Note", [1.0, 0.82, 0.0], drawing),
@@ -679,11 +724,11 @@ pub(crate) fn build_on_page(doc: &Document, d: &Dict, page: Option<[f64; 4]>) ->
         _ => {}
     }
     let mut drawing = drawing;
-    draw_body(&context, &mut drawing)?;
+    draw_body(&context, &mut drawing, budget)?;
     finish_appearance(&context, drawing)
 }
 
-fn appearance_context<'a>(doc: &'a Document, d: &'a Dict, page: Option<[f64; 4]>) -> Option<AppearanceContext<'a>> {
+fn appearance_context<'a>(doc: &'a Document, d: &'a Dict, page: Option<[f64; 4]>, budget: &mut QuadBudget) -> Option<AppearanceContext<'a>> {
     // Imported measurement appearances may include leaders, captions and formatting that
     // this builder cannot reproduce. Preserve them rather than silently losing detail.
     if d.contains(b"Measure") && !d.contains(b"PCMeasureValue") {
@@ -693,21 +738,34 @@ fn appearance_context<'a>(doc: &'a Document, d: &'a Dict, page: Option<[f64; 4]>
     // A number too long for a double reads as infinite, and two near its limit are an infinite
     // width apart: nothing is drawn rather than "inf" written into the appearance (review on #4195).
     let rect = normalised_rect(d).filter(|r| r.iter().all(|x| x.is_finite()) && (r[2] - r[0]).is_finite() && (r[3] - r[1]).is_finite())?;
-    let rect = page.and_then(|page| point_reach(doc, d, rect, page)).unwrap_or(rect);
     // Cloudy borders (§12.5.4, Table 169) apply to squares, circles, polygons and text boxes.
     let cloud = cloud_intensity(d);
     if cloud.is_some() && !matches!(subtype, b"Square" | b"Circle" | b"Polygon" | b"FreeText") {
         return None;
     }
+    let stroke = color(d, b"C")?;
+    let markup = matches!(subtype, b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly");
+    let (quads, count) = if markup || (subtype == b"Redact" && d.contains(b"QuadPoints")) {
+        // Even the cheapest quad path needs two vertices.
+        if budget.vertices < 2 || (markup && stroke.is_none()) {
+            return None;
+        }
+        quads(doc, d.get(b"QuadPoints")?, budget)?
+    } else {
+        (Vec::new(), 0)
+    };
+    // Reuse the geometry that is drawn, keeping the existing raw count limit for widening.
+    let reach_quads = if count <= MAX_MARKUP_QUADS { &quads[..] } else { &[] };
+    let rect = page.and_then(|page| point_reach(d, rect, page, reach_quads)).unwrap_or(rect);
     Some(AppearanceContext {
-        doc,
+        quads,
         dict: d,
         subtype,
         rect,
         cloud,
         opacity: part_opacity(d).line,
         parts: part_opacity(d),
-        stroke: color(d, b"C")?,
+        stroke,
         width: border_width(d),
     })
 }
@@ -741,26 +799,18 @@ pub(crate) const MAX_REACH_POINTS: usize = 4 * MAX_MARKUP_QUADS;
 /// half the border width, and for a line ending (`/LE`) or a cloudy border (§12.5.4) the size
 /// they are drawn at. `None` for other subtypes, more points than the caps allow, and points that
 /// aren't all finite numbers.
-fn drawn_points(doc: &Document, d: &Dict) -> Option<(Vec<f64>, f64)> {
+fn drawn_points(d: &Dict, quads: &[[f64; 8]]) -> Option<(Vec<f64>, f64)> {
     let w = border_width(d);
     let has_ending = || d.get(b"LE").and_then(Object::as_array).is_some_and(|e| e.iter().any(|e| e.as_name().is_some_and(|e| e != b"None")));
     let (points, margin) = match d.name(b"Subtype")? {
         subtype @ (b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly") => {
-            // The quads `draw_markup` draws (`quads`: resolved, malformed ones skipped), counted
-            // before the numbers are read.
-            let array = doc.resolve(d.get(b"QuadPoints")?);
-            let entries = array.as_array()?;
-            if entries.len() / 8 > MAX_MARKUP_QUADS {
-                return None;
-            }
-            let quads = pdfcraft_geom::quad_points::usable_quads(entries.iter().map(|x| doc.resolve(x).as_f64()));
             if quads.is_empty() {
                 return None;
             }
             // How far each quad's stroke reaches past it: half the line's width, and a squiggle's
             // peaks above a quad lower than they are (`draw_markup`).
             let margin = quads.iter().map(|q| markup_overreach(subtype, (q[0] - q[4]).hypot(q[1] - q[5]))).fold(0.0, f64::max);
-            (quads.into_iter().flatten().collect(), margin)
+            (quads.iter().flatten().copied().collect(), margin)
         }
         b"Ink" => {
             let strokes = d.get(b"InkList")?.as_array()?;
@@ -840,11 +890,11 @@ fn drawn_points(doc: &Document, d: &Dict) -> Option<(Vec<f64>, f64)> {
 /// Once a point is outside, the box takes in the strokes' width and line endings too. Nothing
 /// outside the crop box is shown or printed (§14.11.2), so the box grows no further than it; it
 /// never shrinks `rect`, and a `/Rect` that holds every point is kept as it is.
-fn point_reach(doc: &Document, d: &Dict, rect: [f64; 4], page: [f64; 4]) -> Option<[f64; 4]> {
+fn point_reach(d: &Dict, rect: [f64; 4], page: [f64; 4], quads: &[[f64; 8]]) -> Option<[f64; 4]> {
     if !rect.iter().all(|v| v.is_finite()) {
         return None;
     }
-    let (points, margin) = drawn_points(doc, d)?;
+    let (points, margin) = drawn_points(d, quads)?;
     let mut reach = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     for p in points.as_chunks::<2>().0 {
         reach = [reach[0].min(p[0]), reach[1].min(p[1]), reach[2].max(p[0]), reach[3].max(p[1])];
@@ -880,10 +930,10 @@ pub(crate) fn widened_rect(d: &Dict, stream: &Stream) -> Option<[f64; 4]> {
     (bbox.iter().all(|v| v.is_finite()) && Some(bbox) != normalised_rect(d)).then_some(bbox)
 }
 
-fn draw_body(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing) -> Option<()> {
+fn draw_body(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing, budget: &mut QuadBudget) -> Option<()> {
     match context.subtype {
-        b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly" => draw_markup(context, drawing),
-        b"Redact" => draw_redaction(context, drawing),
+        b"Highlight" | b"Underline" | b"StrikeOut" | b"Squiggly" => draw_markup(context, drawing, budget),
+        b"Redact" => draw_redaction(context, drawing, budget),
         b"Square" | b"Circle" => draw_box(context, drawing),
         b"Line" => draw_line(context, drawing),
         b"Polygon" | b"PolyLine" => draw_polygon(context, drawing),
@@ -943,11 +993,11 @@ fn markup_overreach(subtype: &[u8], h: f64) -> f64 {
 /// (about 5 MB of content stream at most).
 const MAX_SQUIGGLY_VERTICES: usize = 200_000;
 
-fn draw_markup(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing) -> Option<()> {
+fn draw_markup(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing, budget: &mut QuadBudget) -> Option<()> {
     let subtype = context.subtype;
     let stroke = context.stroke;
     let c = &mut drawing.content;
-    let q = quads(context)?;
+    let q = &context.quads;
     let col = stroke?;
     // Zigzag vertices for all the squiggly quads together: a file can list tens of thousands of
     // long, thin areas, and each alone is within its own cap.
@@ -958,7 +1008,15 @@ fn draw_markup(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing)
     if subtype == b"Squiggly" && remaining > MAX_SQUIGGLY_VERTICES / 3 {
         return None;
     }
-    for quad in q.iter() {
+    match subtype {
+        b"Highlight" => charge(&mut budget.vertices, q.len().checked_mul(4)?)?,
+        b"Underline" | b"StrikeOut" => charge(&mut budget.vertices, q.len().checked_mul(2)?)?,
+        // Check the minimum upfront. Charge actual vertices as they are generated, without
+        // coarsening an appearance based on its position in the pass (it may be cached).
+        _ if remaining > budget.vertices / 3 => return None,
+        _ => {}
+    }
+    for quad in q {
         let p = |i: usize| (quad[2 * i], quad[2 * i + 1]);
         let (p1, p2, p3, p4) = (p(0), p(1), p(2), p(3));
         let h = (p1.0 - p3.0).hypot(p1.1 - p3.1);
@@ -984,7 +1042,8 @@ fn draw_markup(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing)
                 // Reserve m + 2 l for every later quad before granting this one extra detail.
                 let available = vertices.saturating_sub(remaining.saturating_mul(3)).saturating_sub(1).max(2);
                 let steps = ((len / step).ceil() as usize).clamp(2, 10_000).min(available);
-                vertices = vertices.saturating_sub(steps.saturating_add(1));
+                charge(&mut budget.vertices, steps + 1)?;
+                vertices -= steps + 1;
                 c.push_str(&format!("{}{} w 1 j\n", rg_stroke(col), n(lw)));
                 for i in 0..=steps {
                     let t = i as f64 / steps as f64;
@@ -1001,7 +1060,7 @@ fn draw_markup(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing)
     Some(())
 }
 
-fn draw_redaction(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing) -> Option<()> {
+fn draw_redaction(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawing, budget: &mut QuadBudget) -> Option<()> {
     let d = context.dict;
     let stroke = context.stroke;
     let c = &mut drawing.content;
@@ -1015,16 +1074,18 @@ fn draw_redaction(context: &AppearanceContext<'_>, drawing: &mut AppearanceDrawi
         _ => None,
     });
     // Quadrilaterals are outlined in the `/OC` colour, else in `/C` as they always were.
-    let (q, col) = match d.get(b"QuadPoints") {
-        Some(_) => (quads(context)?, outline.or(stroke)),
+    let rect_quad;
+    let (q, col) = if d.contains(b"QuadPoints") {
+        charge(&mut budget.vertices, context.quads.len().checked_mul(4)?)?;
+        (&context.quads[..], outline.or(stroke))
+    } else {
         // Without `/QuadPoints`, `/Rect` is the area (Table 195): outlined just inside its
         // edges when the mark names an outline colour, else not drawn while marked.
-        None => {
-            let outline = outline?;
-            let rect = context.rect;
-            let [x0, y0, x1, y1] = [rect[0] + 0.5, rect[1] + 0.5, rect[2] - 0.5, rect[3] - 0.5];
-            (vec![[x0, y1, x1, y1, x0, y0, x1, y0]], Some(outline))
-        }
+        let outline = outline?;
+        let rect = context.rect;
+        let [x0, y0, x1, y1] = [rect[0] + 0.5, rect[1] + 0.5, rect[2] - 0.5, rect[3] - 0.5];
+        rect_quad = [[x0, y1, x1, y1, x0, y0, x1, y0]];
+        (&rect_quad[..], Some(outline))
     };
     let col = col.unwrap_or([0.89, 0.13, 0.13]);
     c.push_str(&format!("{}1 w\n", rg_stroke(col)));
