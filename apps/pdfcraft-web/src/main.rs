@@ -165,8 +165,51 @@ async fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
     if !resp.ok() {
         return Err(format!("HTTP {}", resp.status()));
     }
-    let buf = wasm_bindgen_futures::JsFuture::from(resp.array_buffer().map_err(|e| format!("{e:?}"))?).await.map_err(|e| format!("{e:?}"))?;
-    Ok(js_sys::Uint8Array::new(&buf).to_vec())
+    read_response_body(&resp, host::MAX_OPEN_BYTES as usize).await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn read_response_body(resp: &web_sys::Response, limit: usize) -> Result<Vec<u8>, String> {
+    use eframe::wasm_bindgen::JsCast;
+    use js_sys::{Reflect, Uint8Array};
+    use wasm_bindgen_futures::JsFuture;
+
+    let Some(body) = resp.body() else { return Ok(Vec::new()) };
+    let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().unchecked_into();
+    let js_error = |error| format!("{error:?}");
+    let done = "done".into();
+    let value = "value".into();
+    let result = async {
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = JsFuture::from(reader.read()).await.map_err(js_error)?;
+            if Reflect::get(&chunk, &done).map_err(js_error)?.as_bool() == Some(true) {
+                return Ok(bytes);
+            }
+            let chunk: Uint8Array = Reflect::get(&chunk, &value).map_err(js_error)?.dyn_into().map_err(|_| "not a byte chunk")?;
+            let len = chunk.length() as usize;
+            // Fetch exposes decoded bytes here. Content-Length can describe the encoded body.
+            if len > limit - bytes.len() {
+                return Err(format!("The download exceeds the {} MiB open limit.", limit >> 20));
+            }
+            let start = bytes.len();
+            let end = start + len;
+            if end > bytes.capacity() {
+                // Grow geometrically without requesting storage above the download budget.
+                let capacity = end.max((bytes.capacity() * 2).min(limit));
+                bytes.try_reserve_exact(capacity - start).map_err(|e| e.to_string())?;
+            }
+            bytes.resize(end, 0);
+            chunk.copy_to(&mut bytes[start..]);
+        }
+    }
+    .await;
+    if result.is_err() {
+        // Cancel while the reader owns the stream. Keep the original error if cancellation fails.
+        let _ = JsFuture::from(reader.cancel()).await;
+    }
+    reader.release_lock();
+    result
 }
 
 /// The app's canvas: the one element `index.html` and every embedding page must provide, with
@@ -208,7 +251,7 @@ mod host {
     /// The name a file gets when the host sent none (the crate says `document` for a blank name).
     const DEFAULT_NAME: &str = "document.pdf";
 
-    /// The largest file the host may hand over to open, checked before it is copied (the app's own readers have their own limits).
+    /// The web intake byte limit for host messages, browser picks, and startup downloads.
     pub(super) const MAX_OPEN_BYTES: u64 = 512 << 20;
 
     #[derive(Clone)]
