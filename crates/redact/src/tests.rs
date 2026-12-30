@@ -62,7 +62,7 @@ fn reopen(doc: &Document) -> Document {
 }
 
 /// A word drawn as outlines names itself in /ActualText. A mark over part of it removes the
-/// outlines (a shading painting them is clipped instead), and the name, which would still read the
+/// outlines (or a shading painting them), and the name, which would still read the
 /// whole word, goes with them. A word the mark misses keeps its own.
 #[test]
 fn redacted_paint_loses_the_actual_text_that_names_it() {
@@ -83,8 +83,7 @@ fn redacted_paint_loses_the_actual_text_that_names_it() {
     mark(&mut doc, 0, &[[90.0, 95.0, 130.0, 125.0]], "");
     apply(&mut doc, None).unwrap();
     let c = content(&doc, 0);
-    // Drawn after a clip that cuts the region out.
-    assert!(!c.contains("SHADED") && c.find("W*").zip(c.find(" sh")).is_some_and(|(w, s)| w < s), "{c}");
+    assert!(!c.contains("SHADED") && !c.contains(" sh"), "{c}");
 
     // A path that clips as it paints.
     let mut doc = one_page(b"q /Span <</ActualText (CLIPS)>> BDC 100 100 m 160 100 l 160 120 l 100 120 l h W f EMC Q", "", vec![]);
@@ -92,6 +91,43 @@ fn redacted_paint_loses_the_actual_text_that_names_it() {
     assert_eq!(apply(&mut doc, None).unwrap().paths_removed, 1);
     let c = content(&doc, 0);
     assert!(!c.contains("CLIPS"), "{c}");
+}
+
+/// A synthetic three-vertex, gray triangle mesh. Each vertex is flag, x, y, gray (8 bits each).
+fn triangle_mesh() -> Vec<u8> {
+    stream(
+        "/ShadingType 4 /ColorSpace /DeviceGray /BitsPerCoordinate 8 /BitsPerComponent 8 /BitsPerFlag 8 /Decode [0 200 0 200 0 1]",
+        &[0, 100, 100, 80, 0, 200, 100, 120, 0, 100, 200, 160],
+    )
+}
+
+#[test]
+fn applied_redaction_drops_mesh_data_from_a_full_save() {
+    // The page inherits its resources, and a Form without resources draws through them.
+    let mut doc = pdf(vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /Resources << /XObject << /Fm 5 0 R >> /Shading 6 0 R >> >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Contents 4 0 R >>".to_vec(),
+        stream("", b"/Fm Do"),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 300 300]", b"/Mesh sh"),
+        b"<< /Mesh 7 0 R >>".to_vec(),
+        triangle_mesh(),
+    ]);
+    mark(&mut doc, 0, &[[80.0, 80.0, 95.0, 95.0]], "");
+    apply(&mut doc, None).unwrap();
+    let saved = Document::open(Arc::new(write_full(&doc, &SaveOptions::default()).unwrap())).unwrap();
+    assert!(saved.scan_objects().all(|(_, obj)| !matches!(&*obj, Object::Stream(s) if s.dict.contains(b"ShadingType"))));
+}
+
+#[test]
+fn redaction_refuses_when_a_saved_reference_keeps_a_removed_mesh() {
+    let mut doc = one_page(b"/Mesh sh", "/Shading << /Mesh 7 0 R >>", vec![triangle_mesh()]);
+    let root = doc.root().unwrap();
+    doc.update_dict(root, |d| d.set(b"MeshCopy".to_vec(), Object::Ref(ObjRef::new(7, 0)))).unwrap();
+    mark(&mut doc, 0, &[[80.0, 80.0, 95.0, 95.0]], "");
+    let before = write_full(&doc, &SaveOptions::default()).unwrap();
+    assert!(matches!(apply(&mut doc, None), Err(RedactError::Refused(s)) if s.contains("shading data")));
+    assert_eq!(write_full(&doc, &SaveOptions::default()).unwrap(), before);
 }
 
 /// A CMap with a codespace range the font parser can't keep (five bytes) makes the page's text a
@@ -533,6 +569,7 @@ fn removed_text_kept_for_the_metadata_check_is_bounded_per_document() {
         removed_appearances: HashSet::new(),
         appearance_scan_limit: false,
         pruned_patterns: Vec::new(),
+        retired_shadings: Vec::new(),
     };
     let rects = [[5.0, 99.0, 200.0, 102.0]];
     let kept = |a: &Applying| a.removed_text.iter().map(String::len).sum::<usize>();

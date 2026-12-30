@@ -457,7 +457,7 @@ fn appearance_streams(doc: &Document, annot: &Object) -> Vec<ObjRef> {
 
 /// The appearance streams of a page's annotations that have no resources of their own: they draw
 /// through the page's, as [`scan_stream_object`] reads them.
-fn resourceless_appearances(doc: &Document, page: &Dict) -> Vec<ObjRef> {
+pub(super) fn resourceless_appearances(doc: &Document, page: &Dict) -> Vec<ObjRef> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for annot in crate::annots_of(doc, page) {
