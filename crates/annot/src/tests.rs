@@ -5784,6 +5784,14 @@ fn a_stroke_that_reaches_onto_the_page_from_points_off_it_widens_the_box() {
     let shown = list(&display, 0);
     // The stroke spans 398 to 404 across and 97 to 203 along; the page shows up to 400.
     assert_eq!(nums_of(&shown[0], b"Rect"), [10.0, 10.0, 203.0, 400.0]);
+
+    // Flattening already knows the crop. It should get the same geometry without copying Annots.
+    let mut doc = doc;
+    let crop = pdfcraft_model::pages(&doc)[0].crop(&doc);
+    crate::lookup::ANNOTS_ENTRIES_COPIED.with(|n| n.set(0));
+    set_appearance_on_page(&mut doc, ObjRef::new(4, 0), crop).unwrap();
+    assert_eq!(crate::lookup::ANNOTS_ENTRIES_COPIED.with(|n| n.get()), 0);
+    assert_eq!(nums_of(&list(&doc, 0)[0], b"Rect"), nums_of(&shown[0], b"Rect"));
 }
 
 /// A cached display appearance was drawn for its page's crop box: once the crop box grows, the

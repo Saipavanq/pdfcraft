@@ -16,6 +16,15 @@ pub fn set_appearance(doc: &mut Document, r: ObjRef) -> Result<(), AnnotError> {
     draw_appearance(doc, r)
 }
 
+/// Like [`set_appearance`], using the listing page's visible region ([`pdfcraft_model::Page::crop`])
+/// when the caller already knows it. No page or annotation list is searched.
+pub fn set_appearance_on_page(doc: &mut Document, r: ObjRef, crop: [f64; 4]) -> Result<(), AnnotError> {
+    let d = annot_dict(doc, r);
+    refuse_foreign_text(doc, &d)?;
+    let crop = appearance::is_drawn_from_points(&d).then_some(crop);
+    draw_with_crop(doc, r, &d, crop)
+}
+
 /// Put `before` back when redrawing fails, so a refused edit does not keep the new rectangle or style.
 pub(crate) fn redraw_or_restore(doc: &mut Document, r: ObjRef, before: Dict) -> Result<(), AnnotError> {
     if let Err(e) = set_appearance(doc, r) {
@@ -32,12 +41,16 @@ pub(crate) fn redraw_or_restore(doc: &mut Document, r: ObjRef, before: Dict) -> 
 /// can't show, and for display-only copies.
 pub(crate) fn draw_appearance(doc: &mut Document, r: ObjRef) -> Result<(), AnnotError> {
     let d = annot_dict(doc, r);
+    let crop = appearance::is_drawn_from_points(&d).then(|| page_box_listing(doc, r)).flatten();
+    draw_with_crop(doc, r, &d, crop)
+}
+
+fn draw_with_crop(doc: &mut Document, r: ObjRef, d: &Dict, crop: Option<[f64; 4]>) -> Result<(), AnnotError> {
     let subtype = String::from_utf8_lossy(d.name(b"Subtype").unwrap_or_default()).into_owned();
-    let page = appearance::is_drawn_from_points(&d).then(|| page_box_listing(doc, r)).flatten();
-    let direct = with_direct_values(doc, &d);
-    let Some(stream) = build_appearance(doc, &d, &direct, page) else { return Err(AnnotError::Unsupported(subtype)) };
+    let direct = with_direct_values(doc, d);
+    let Some(stream) = build_appearance(doc, d, &direct, crop) else { return Err(AnnotError::Unsupported(subtype)) };
     let built = Built::new(stream, &direct);
-    apply_appearance(doc, r, &d, built)
+    apply_appearance(doc, r, d, built)
 }
 
 /// Whether [`set_appearance`] can draw the annotation `d`: read as the display reads it, with
