@@ -98,16 +98,21 @@ fn dict_contents(doc: &Document, d: &Dict) -> Option<Vec<u8>> {
     if s.hex { Some(s.bytes.clone()) } else { unhex(&s.bytes) }
 }
 
+/// A later field that reuses the name is a different field. Match the object when we have
+/// one, and the name only when neither side has an object.
+fn same_field(current: &Field, signed: &Field) -> bool {
+    match current.r {
+        Some(want) => signed.r == Some(want),
+        None => signed.r.is_none() && signed.name == current.name,
+    }
+}
+
 /// Locate the signature or standalone timestamp dictionary in an earlier revision `rev`.
 fn find_sig_in_revision(rev: &Document, field: Option<&Field>, stamp_ref: Option<ObjRef>) -> Option<Dict> {
     if let Some(f) = field {
-        // A later field that reuses the name is a different field. Match the object when we
-        // have one, and the name only when neither side has an object. Two candidates is not
-        // a match: the signature must not be reported on an attacker-chosen widget.
-        let mut matched = sig_fields(rev).into_iter().filter(|of| match f.r {
-            Some(want) => of.r == Some(want),
-            None => of.r.is_none() && of.name == f.name,
-        });
+        // Two candidates is not a match: the signature must not be reported on an
+        // attacker-chosen widget.
+        let mut matched = sig_fields(rev).into_iter().filter(|of| same_field(f, of));
         let found = matched.next()?;
         if matched.next().is_some() {
             return None;
@@ -334,7 +339,7 @@ pub(super) fn validate_into(context: SignatureValidation<'_>, v: &Dict) {
 /// The verdict once the signature value has been checked: chain and trust, the signing time
 /// against the certificate's validity, and what later revisions changed.
 fn finish_validation(context: SignatureValidation<'_>, verified: VerifiedSignature<'_>) {
-    let SignatureValidation { doc, bytes, trust, info, cache, .. } = context;
+    let SignatureValidation { doc, bytes, trust, field, info, cache, .. } = context;
     let VerifiedSignature { covered, certificate: cert, embedded, cms_time, unverified_time } = verified;
     info.signing_time = cms_time.or_else(|| info.date.as_deref().and_then(Time::from_pdf));
     // The time the chain is judged at: trusted timestamp, else the signer's claimed time.
@@ -380,7 +385,7 @@ fn finish_validation(context: SignatureValidation<'_>, verified: VerifiedSignatu
                     .collect()
             })
             .unwrap_or_default();
-        let bound = ending.iter().position(|(f, _)| f.name == info.field);
+        let bound = field.and_then(|current| ending.iter().position(|(signed, _)| same_field(current, signed)));
         let candidates = match bound {
             Some(i) => vec![ending.swap_remove(i)],
             None => std::mem::take(&mut ending),
