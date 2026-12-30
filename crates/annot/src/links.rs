@@ -1,6 +1,8 @@
 //! Links (ISO 32000-2 §12.5.6.5): create, edit and remove link annotations with Acrobat's Link
 //! Properties (appearance and a go-to-page or open-a-web-page action).
 
+use std::collections::HashMap;
+
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
 
 use crate::{AnnotError, annots, page_ref, page_refs, set_annots};
@@ -150,12 +152,12 @@ fn nums(doc: &Document, o: Option<&Object>) -> Vec<f64> {
     o.map(|o| doc.resolve(o)).and_then(|a| a.as_array().map(|a| a.iter().filter_map(|x| doc.resolve(x).as_f64()).collect())).unwrap_or_default()
 }
 
-fn action_of(doc: &Document, d: &Dict, pages: &[ObjRef], uri_budget: &mut usize) -> LinkAction {
+fn action_of(doc: &Document, d: &Dict, page_index: &HashMap<ObjRef, usize>, uri_budget: &mut usize) -> LinkAction {
     let page_view = |dest: &Object| -> Option<LinkAction> {
         let a = doc.resolve(dest);
         let a = a.as_array()?;
         let page = match a.first()? {
-            Object::Ref(r) => pages.iter().position(|p| p == r),
+            Object::Ref(r) => page_index.get(r).copied(),
             Object::Int(i) => usize::try_from(*i).ok(),
             _ => None,
         }?;
@@ -212,6 +214,7 @@ fn style_of(doc: &Document, d: &Dict) -> LinkStyle {
 /// Every link in the document.
 pub fn list(doc: &Document) -> Vec<LinkItem> {
     let Ok(pages) = page_refs(doc) else { return Vec::new() };
+    let page_index = pages.iter().copied().enumerate().map(|(i, page)| (page, i)).collect();
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut uri_budget = MAX_URI_BYTES;
@@ -236,7 +239,7 @@ pub fn list(doc: &Document) -> Vec<LinkItem> {
                 index: k,
                 obj: a.as_ref(),
                 rect: [r[0].min(r[2]), r[1].min(r[3]), r[0].max(r[2]), r[1].max(r[3])],
-                action: action_of(doc, &d, &pages, &mut uri_budget),
+                action: action_of(doc, &d, &page_index, &mut uri_budget),
                 style: style_of(doc, &d),
             });
         }
