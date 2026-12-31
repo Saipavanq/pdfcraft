@@ -150,6 +150,9 @@ impl Fonts {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct TextLimit;
+
 #[derive(Default)]
 struct Shown {
     by_size: HashMap<i64, (usize, usize)>,
@@ -166,36 +169,53 @@ struct Shown {
 }
 
 impl Shown {
-    fn show(&mut self, state: &State, bytes: &[u8]) {
+    fn show(&mut self, state: &State, bytes: &[u8], remaining_text: &mut usize) -> Result<(), TextLimit> {
         // A vertical font's glyphs advance down the page, invisible or not, so the text after
         // them is placed where the extents do not follow.
         self.unbounded |= state.vertical;
         let Some(metrics) = state.metrics.as_ref().filter(|_| !state.invisible) else {
             self.unbounded |= state.metrics.is_none();
-            return;
+            return Ok(());
         };
-        // Codes without a Unicode mapping still paint glyphs: the text's extent is not known.
-        let unmapped = metrics.codes(bytes).iter().any(|&(code, _)| metrics.text_of(code).is_none());
-        self.unbounded |= unmapped;
-        let text = metrics.decode(bytes);
-        let chars = text.chars().filter(|c| !c.is_whitespace()).count();
-        if chars == 0 {
-            return;
+        let [a, b, c, d, e, f] = state.tm.then(&state.ctm).0;
+        let size = (state.size * c.hypot(d)).abs();
+        let valid_size = size.is_finite() && size > 0.0 && size <= 1e6;
+        let previous = (self.text.len(), self.kept);
+        if self.moved {
+            self.keep(' ');
         }
-        self.letters |= text.chars().any(char::is_alphabetic);
+        let mut chars = 0usize;
+        for (code, _) in metrics.codes(bytes) {
+            let Some(text) = metrics.text_of(code) else {
+                // Unmapped codes still paint glyphs: their text extent is unknown.
+                self.unbounded = true;
+                continue;
+            };
+            // A lookup materializes at most one bounded CMap destination. Charge its UTF-8
+            // bytes before scanning it, even after the retained evidence is full.
+            *remaining_text = remaining_text.checked_sub(text.len()).ok_or(TextLimit)?;
+            for ch in text.chars() {
+                chars += usize::from(!ch.is_whitespace());
+                self.letters = self.letters || ch.is_alphabetic();
+                if valid_size {
+                    self.keep(ch);
+                }
+            }
+        }
+        if chars == 0 {
+            self.text.truncate(previous.0);
+            self.kept = previous.1;
+            return Ok(());
+        }
         if !self.shown {
             (self.shown, self.lines) = (true, 1);
         } else if self.moved {
             self.lines = self.lines.saturating_add(1);
-            self.keep(" ");
         }
         self.moved = false;
-        let [a, b, c, d, e, f] = state.tm.then(&state.ctm).0;
-        let size = (state.size * c.hypot(d)).abs();
-        if !size.is_finite() || size <= 0.0 || size > 1e6 {
-            return;
+        if !valid_size {
+            return Ok(());
         }
-        self.keep(&text);
         let run = advance(state, metrics, bytes);
         self.unbounded |= !run.declared;
         let (low, high) = (state.rise, state.rise + state.size);
@@ -209,12 +229,13 @@ impl Shown {
         if metrics.bold {
             entry.1 = entry.1.saturating_add(chars);
         }
+        Ok(())
     }
 
-    fn keep(&mut self, text: &str) {
-        for ch in text.chars().take(MAX_KEPT_CHARS.saturating_sub(self.kept)) {
+    fn keep(&mut self, ch: char) {
+        if self.kept < MAX_KEPT_CHARS {
             self.text.push(ch);
-            self.kept = self.kept.saturating_add(1);
+            self.kept += 1;
         }
     }
 
@@ -292,16 +313,17 @@ fn vertical(doc: &Document, font: &Object) -> bool {
 }
 
 /// Shows `bytes` in `object`, if any, then moves the text matrix past them.
-fn show(state: &mut State, object: Option<&mut Shown>, bytes: &[u8]) {
+fn show(state: &mut State, object: Option<&mut Shown>, bytes: &[u8], remaining_text: &mut usize) -> Result<(), TextLimit> {
     if let Some(o) = object {
-        o.show(state, bytes);
+        o.show(state, bytes, remaining_text)?;
     }
     let moved = state.metrics.as_ref().map_or(0.0, |m| advance(state, m, bytes).width);
     state.tm = Matrix::translate(moved, 0.0).then(&state.tm);
+    Ok(())
 }
 
 /// The text state and text-showing operators other than `Tf`.
-fn text_op(state: &mut State, object: Option<&mut Shown>, op: &Op) {
+fn text_op(state: &mut State, object: Option<&mut Shown>, op: &Op, remaining_text: &mut usize) -> Result<(), TextLimit> {
     match op.op.as_slice() {
         b"TL" => state.leading = op.num(0).unwrap_or(state.leading),
         b"Ts" => state.rise = op.num(0).unwrap_or(state.rise),
@@ -347,12 +369,12 @@ fn text_op(state: &mut State, object: Option<&mut Shown>, op: &Op) {
             if op.op != b"T*"
                 && let Some(Object::String(s)) = op.operands.last()
             {
-                show(state, object, &s.bytes);
+                show(state, object, &s.bytes, remaining_text)?;
             }
         }
         b"Tj" => {
             if let Some(Object::String(s)) = op.operands.first() {
-                show(state, object, &s.bytes);
+                show(state, object, &s.bytes, remaining_text)?;
             }
         }
         b"TJ" => {
@@ -360,7 +382,7 @@ fn text_op(state: &mut State, object: Option<&mut Shown>, op: &Op) {
                 let mut object = object;
                 for item in items {
                     match item {
-                        Object::String(s) => show(state, object.as_deref_mut(), &s.bytes),
+                        Object::String(s) => show(state, object.as_deref_mut(), &s.bytes, remaining_text)?,
                         other => {
                             let n = other.as_f64().unwrap_or(0.0);
                             let moved = -n / 1000.0 * state.size * state.spacing[2];
@@ -372,11 +394,19 @@ fn text_op(state: &mut State, object: Option<&mut Shown>, op: &Op) {
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// The evidence for each `(BT, ET)` operator span of a page, in order. `resources` is the page's
-/// `/Font` resource dictionary; `fonts` is shared by the document's pages.
-pub(crate) fn evidence(doc: &Document, fonts: &mut Fonts, resources: &Dict, ops: &[Op], spans: &[(usize, usize)]) -> Vec<Evidence> {
+/// `/Font` resource dictionary. The font cache and remaining Unicode budget are shared by all pages.
+pub(crate) fn evidence(
+    doc: &Document,
+    fonts: &mut Fonts,
+    resources: &Dict,
+    ops: &[Op],
+    spans: &[(usize, usize)],
+    remaining_text: &mut usize,
+) -> Result<Vec<Evidence>, TextLimit> {
     let mut by_name: HashMap<Vec<u8>, (Option<Rc<Metrics>>, bool)> = HashMap::new();
     let mut state = State {
         ctm: Matrix::IDENTITY,
@@ -424,7 +454,7 @@ pub(crate) fn evidence(doc: &Document, fonts: &mut Fonts, resources: &Dict, ops:
                         .clone()
                 });
             }
-            _ => text_op(&mut state, object, op),
+            _ => text_op(&mut state, object, op, remaining_text)?,
         }
         if current.as_ref().is_some_and(|c| c.0 == at)
             && let Some((_, o)) = current.take()
@@ -433,7 +463,7 @@ pub(crate) fn evidence(doc: &Document, fonts: &mut Fonts, resources: &Dict, ops:
         }
     }
     out.resize(spans.len().saturating_add(out.len()), Evidence::default());
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -521,7 +551,7 @@ mod tests {
         let ops = pdfcraft_content::parse(content).ops;
         let at = |name: &[u8]| -> Vec<usize> { ops.iter().enumerate().filter(|(_, o)| o.op == name).map(|(i, _)| i).collect() };
         let spans: Vec<(usize, usize)> = at(b"BT").into_iter().zip(at(b"ET")).collect();
-        evidence(&doc, &mut Fonts::default(), &resources, &ops, &spans)
+        evidence(&doc, &mut Fonts::default(), &resources, &ops, &spans, &mut 1_000_000).unwrap()
     }
 
     #[test]
@@ -617,7 +647,7 @@ mod tests {
         let ops = pdfcraft_content::parse(content).ops;
         let at = |name: &[u8]| -> Vec<usize> { ops.iter().enumerate().filter(|(_, o)| o.op == name).map(|(i, _)| i).collect() };
         let spans: Vec<(usize, usize)> = at(b"BT").into_iter().zip(at(b"ET")).collect();
-        evidence(&doc, &mut Fonts::default(), &resources, &ops, &spans)
+        evidence(&doc, &mut Fonts::default(), &resources, &ops, &spans, &mut 1_000_000).unwrap()
     }
 
     #[test]
