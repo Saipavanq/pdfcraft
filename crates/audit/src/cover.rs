@@ -758,19 +758,79 @@ fn shows_glyphs(op: &Op) -> bool {
     }
 }
 
-/// Only explicit groups in `/D /OFF` suppress covers. `/BaseState`, `/ON` and
-/// optional-content membership dictionaries stay visible to the audit.
+/// Suppress only explicit OFF groups that stay off after default View auto state.
 fn off_layers(doc: &Document) -> HashSet<ObjRef> {
     let Some(root) = doc.trailer().get(b"Root").map(|value| doc.resolve(value)) else { return HashSet::new() };
     let props = root.as_dict().and_then(|dict| dict.get(b"OCProperties")).map(|value| doc.resolve(value));
     let configuration = props.as_deref().and_then(Object::as_dict).and_then(|dict| dict.get(b"D")).map(|value| doc.resolve(value));
-    let off = configuration.as_deref().and_then(Object::as_dict).and_then(|dict| dict.get(b"OFF")).map(|value| doc.resolve(value));
-    off.as_deref()
-        .and_then(Object::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|value| if let Object::Ref(id) = value { Some(*id) } else { None })
-        .collect()
+    let Some(config) = configuration.as_deref().and_then(Object::as_dict) else { return HashSet::new() };
+    let off = config.get(b"OFF").map(|value| doc.resolve(value));
+    let mut off: HashSet<_> = off.as_deref().and_then(Object::as_array).into_iter().flatten().filter_map(Object::as_ref).collect();
+    off.retain(|id| matches!(&*doc.get(*id), Object::Dict(group) if group.get(b"Type").and_then(Object::as_name) == Some(b"OCG")));
+    if !off.is_empty()
+        && let Some(applications) = config.get(b"AS")
+        && with_resolved(doc, applications, |value| apply_view_auto_state(doc, value, &mut off)).is_none()
+    {
+        // Do not suppress covers based on an incomplete visibility decision.
+        off.clear();
+    }
+    off
+}
+
+/// Borrow direct objects so repeated references to applications never copy their arrays.
+fn with_resolved<T>(doc: &Document, value: &Object, read: impl FnOnce(&Object) -> T) -> T {
+    if matches!(value, Object::Ref(_)) { read(&doc.resolve(value)) } else { read(value) }
+}
+
+fn apply_view_auto_state(doc: &Document, applications: &Object, off: &mut HashSet<ObjRef>) -> Option<()> {
+    // Bound the same inputs as hayro-interpret's default View pass. If a bound is hit,
+    // keep the covers rather than relying on the partially evaluated configuration.
+    let applications = applications.as_array()?;
+    if applications.len() > 256 {
+        return None;
+    }
+    let mut groups_left: usize = 4096;
+    let mut checked = HashSet::new();
+    for application in applications {
+        with_resolved(doc, application, |value| {
+            let Object::Dict(application) = value else { return None };
+            if !with_resolved(doc, application.get(b"Event")?, |value| value.as_name().map(|name| name == b"View"))? {
+                return Some(());
+            }
+            let view = with_resolved(doc, application.get(b"Category")?, |value| {
+                let categories = value.as_array()?;
+                (categories.len() <= 16).then(|| categories.iter().any(|value| value.as_name() == Some(b"View")))
+            })?;
+            if !view {
+                return Some(());
+            }
+            with_resolved(doc, application.get(b"OCGs")?, |value| {
+                let groups = value.as_array()?;
+                groups_left = groups_left.checked_sub(groups.len())?;
+                for id in groups.iter().filter_map(Object::as_ref) {
+                    // Every View recommendation for a group reads the same Usage entry.
+                    if off.contains(&id) && checked.insert(id) && view_state_on(doc, id) {
+                        off.remove(&id);
+                    }
+                }
+                Some(())
+            })
+        })?;
+    }
+    Some(())
+}
+
+fn view_state_on(doc: &Document, id: ObjRef) -> bool {
+    let group = doc.get(id);
+    let Some(usage) = group.as_dict().and_then(|group| group.get(b"Usage")) else { return false };
+    with_resolved(doc, usage, |usage| {
+        let Some(view) = usage.as_dict().and_then(|usage| usage.get(b"View")) else { return false };
+        with_resolved(doc, view, |view| {
+            view.as_dict()
+                .and_then(|view| view.get(b"ViewState"))
+                .is_some_and(|state| with_resolved(doc, state, |state| state.as_name() == Some(b"ON")))
+        })
+    })
 }
 
 /// Every opaque filled rectangle drawn by a page's content (and its form XObjects), with paint
