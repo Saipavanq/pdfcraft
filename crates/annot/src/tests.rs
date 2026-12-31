@@ -2336,6 +2336,26 @@ fn the_eraser_cuts_strokes_and_removes_empty_drawings() {
     assert!(!list(&doc, 0).iter().any(|d| d.name(b"Subtype") == Some(b"Ink")));
 }
 
+#[test]
+fn the_eraser_bounds_comparisons_across_strokes() {
+    let mut doc = fixture();
+    let shape = Shape::Ink { strokes: vec![vec![[10.0, 50.0], [510.0, 50.0]], vec![[10.0, 50.0], [510.0, 50.0]]] };
+    let i = add_annotation(&mut doc, &new(0, shape), &meta("i")).unwrap();
+    let before = write_incremental(&doc, &SaveOptions::default()).unwrap();
+
+    // Every sample hits the first segment, but we budget for a full path scan. The two
+    // strokes' 4,000 interpolated samples fit; their final points take the total over.
+    let mut path = vec![[510.0, 50.0]; 2001];
+    path[0] = [10.0, 50.0];
+    let result = erase_ink(&mut doc, 0, i, &path, 0.5, &meta("e"));
+    assert!(matches!(result, Err(AnnotError::Invalid(ref message)) if message.contains("eraser path")), "{result:?}");
+    assert_eq!(write_incremental(&doc, &SaveOptions::default()).unwrap(), before);
+
+    path.pop();
+    assert!(erase_ink(&mut doc, 0, i, &path, 0.5, &meta("e")).unwrap());
+    assert!(!list(&doc, 0).iter().any(|d| d.name(b"Subtype") == Some(b"Ink")));
+}
+
 /// A document holding only a catalog, for appearance builds from a bare dictionary whose
 /// values are all direct.
 fn bare_doc() -> Document {
