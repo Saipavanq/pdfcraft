@@ -254,18 +254,29 @@ fn only_validation_data(allowed: &mut Vec<&'static str>, disallowed: &mut Vec<&'
 /// Whether every signature object `doc` gained or changed since the signed revision `old` is an
 /// invisible document timestamp. A signature annotation (a widget, or a dictionary carrying a
 /// signature value or role) that the signed revision did not hold byte for byte must be a
-/// `/SubFilter /ETSI.RFC3161` value in a widget that shows nothing — no positive-area `/Rect`,
-/// or the Hidden or NoView flag set. An approval signature, an empty signature widget, or a
-/// visible one fails, whatever `/Type` or `/SubFilter` it claims. Judged on the objects
-/// themselves, not on the `/AcroForm /Fields` listing, so a widget with no `/T` or one reached
-/// only through a page's `/Annots` is covered too.
+/// `/SubFilter /ETSI.RFC3161` value in a widget that draws nothing on screen or in print.
+/// An approval signature, an empty signature widget, or a visible one fails, whatever `/Type`
+/// or `/SubFilter` it claims. The check includes widgets only in a page's `/Annots`, even without
+/// a name or a place in `/AcroForm /Fields`.
 fn only_invisible_timestamps_added(doc: &Document, old: &Document) -> bool {
-    /// A widget shows nothing: no `/Rect` enclosing a positive area, or Hidden (2) / NoView (32).
     fn invisible(doc: &Document, w: &Dict) -> bool {
-        let flags = w.get(b"F").and_then(|o| doc.resolve(o).as_int()).unwrap_or(0);
-        let area =
-            super::listing::nums(doc, w, b"Rect").filter(|r| r.len() == 4).is_some_and(|r| (r[0] - r[2]).abs() > 0.5 && (r[1] - r[3]).abs() > 0.5);
-        !area || flags & (2 | 32) != 0
+        const HIDDEN: u32 = 2;
+        const PRINT: u32 = 4;
+        const NO_VIEW: u32 = 32;
+        let flags = w.get(b"F").and_then(|o| doc.resolve(o).as_int()).and_then(|f| u32::try_from(f).ok()).unwrap_or(0);
+        // NoView only suppresses screen rendering; printing honors Print unless Hidden is set.
+        if flags & HIDDEN != 0 || flags & (NO_VIEW | PRINT) == NO_VIEW {
+            return true;
+        }
+        let Some(rect) = w.get(b"Rect") else { return true };
+        let rect = doc.resolve(rect);
+        let Some([x0, y0, x1, y1]) = rect.as_array().map(Vec::as_slice) else { return false };
+        let number = |o: &Object| doc.resolve(o).as_f64().filter(|n| n.is_finite());
+        // Even a fraction of a point can draw. Only a proven zero span is safe.
+        match (number(x0), number(y0), number(x1), number(y1)) {
+            (Some(x0), Some(y0), Some(x1), Some(y1)) => x0 == x1 || y0 == y1,
+            _ => false,
+        }
     }
     for num in doc.object_numbers() {
         let new = doc.get(ObjRef { num, generation: doc.generation(num) });
