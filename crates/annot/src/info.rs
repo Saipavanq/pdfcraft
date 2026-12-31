@@ -75,12 +75,12 @@ pub struct PopupInfo {
 /// an indirect reference)".
 pub(crate) fn own_popup(doc: &Document, own: Option<ObjRef>, annot: &Dict) -> Option<ObjRef> {
     let pr = annot.reference(b"Popup")?;
-    let is_own = doc.get(pr).as_dict().is_some_and(|pd| {
-        pd.name(b"Subtype") == Some(b"Popup")
-            && pd
-                .get(b"Parent")
-                .is_none_or(|parent| parent.as_ref().is_some_and(|parent| own.is_some_and(|own| final_ref(doc, parent) == final_ref(doc, own))))
-    });
+    let popup = doc.get(pr);
+    let Object::Dict(pd) = &*popup else { return None };
+    let is_own = pd.name(b"Subtype") == Some(b"Popup")
+        && pd
+            .get(b"Parent")
+            .is_none_or(|parent| parent.as_ref().is_some_and(|parent| own.is_some_and(|own| final_ref(doc, parent) == final_ref(doc, own))));
     is_own.then_some(pr)
 }
 

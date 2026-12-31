@@ -632,7 +632,7 @@ pub fn move_annotation(doc: &mut Document, page: usize, index: usize, dx: f64, d
                 .collect(),
         ))
     };
-    let popup = annot_dict(doc, r).reference(b"Popup");
+    let popup = own_popup(doc, Some(r), &annot_dict(doc, r));
     doc.update_dict(r, |d| {
         for (k, every) in [(&b"Rect"[..], false), (b"QuadPoints", true), (b"L", false), (b"CL", true), (b"Vertices", true)] {
             if let Some(v) = d.get(k).and_then(|o| shift(o, every)) {
@@ -645,9 +645,7 @@ pub fn move_annotation(doc: &mut Document, page: usize, index: usize, dx: f64, d
         }
         touch(d, meta);
     })?;
-    if let Some(p) = popup
-        && doc.get(p).as_dict().is_some()
-    {
+    if let Some(p) = popup {
         doc.update_dict(p, |d| {
             if let Some(v) = d.get(b"Rect").and_then(|o| shift(o, false)) {
                 d.set(b"Rect".to_vec(), v);
