@@ -301,14 +301,11 @@ fn xobject_bbox(doc: &Document, xobjects: &Dict, op: &pdfcraft_content::Op, top:
     let r = op.name(0).and_then(|n| xobjects.get(n)).and_then(Object::as_ref)?;
     Some(match &*doc.get(r) {
         Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Form") => {
-            let bb: Vec<f64> =
-                s.dict.get(b"BBox").and_then(|b| b.as_array().map(|a| a.iter().filter_map(Object::as_f64).collect())).unwrap_or_default();
+            let [a, b, c, d] = s.dict.get(b"BBox")?.as_array()?.as_slice() else { return None };
+            let bbox = [a.as_f64()?, b.as_f64()?, c.as_f64()?, d.as_f64()?];
             let m = Matrix::from_operands(s.dict.get(b"Matrix").and_then(|m| m.as_array()).map(Vec::as_slice).unwrap_or(&[]))
                 .unwrap_or(Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
-            match bb[..] {
-                [a, b, c, d] => m.then(top).bbox([a, b, c, d]),
-                _ => return None,
-            }
+            m.then(top).bbox(bbox)
         }
         _ => top.bbox([0.0, 0.0, 1.0, 1.0]),
     })
