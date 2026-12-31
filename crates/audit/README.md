@@ -35,8 +35,8 @@ Limits, by design and documented rather than hidden:
 
 It fails closed: an undecodable content stream, malformed `/Annots`, form XObjects nested deeper
 than 32 or in a cycle, a walk past the operator bound, more than 65,536 rectangular subpaths in
-one filled path or more than about a million filled rectangles on a page, overlapping subpaths
-whose holes take more grid work than the audit's per-page bound, more than 50 million
+one filled path or more than about a million filled rectangles on a page, fill-rule evaluation
+or rectangle joining that exceeds the audit's shared per-page path budget, more than 50 million
 cover-against-word comparisons on a page, or more than 64 MiB of covered text in the report is
 an error, never "no findings".
 

@@ -103,7 +103,7 @@ struct Gs {
 /// leave holes (even-odd, or windings that disagree). Past it every rectangular subpath counts
 /// as painted: the audit may then flag text in a hole, but never misses a cover.
 const MAX_EXACT_SUBPATHS: usize = 32;
-/// Bound on the grid cells times subpaths [`painted`] examines per page.
+/// Bound on grid cells times subpaths and rectangle pairs examined per page.
 const MAX_PATH_WORK: usize = 100_000_000;
 /// Most rectangular subpaths one path holds, and most filled rectangles one page's walk keeps: past
 /// either the page has more covers than the audit compares, so the audit says so before the
@@ -111,22 +111,21 @@ const MAX_PATH_WORK: usize = 100_000_000;
 const MAX_PATH_RECTS: usize = 1 << 16;
 const MAX_PAGE_RECTS: usize = 1 << 20;
 
-/// Most rectangles one fill paints that [`join_touching`] looks for neighbours among.
-const MAX_JOINED: usize = 64;
+/// Charge work shared by fill-rule evaluation and rectangle joining on the entire page.
+fn charge_path_work(work: &mut usize, cost: usize) -> Result<(), AuditError> {
+    *work = work.saturating_add(cost);
+    if *work > MAX_PATH_WORK { Err(AuditError::TooMuchPathWork) } else { Ok(()) }
+}
 
-/// `rects` with those that touch along a whole edge (same extent on the other axis) joined into
-/// one: a fill of four rectangles side by side over a word hides it as one, and each alone covers
-/// too little of it to be a cover. Left as they are past [`MAX_JOINED`], where every rectangle is
-/// still reported separately.
-fn join_touching(mut rects: Vec<[f64; 4]>) -> Vec<[f64; 4]> {
-    if rects.len() < 2 || rects.len() > MAX_JOINED {
-        return rects;
-    }
+/// Join rectangles that touch or overlap along an axis and have the same extent on the other.
+/// If the page budget runs out, the unjoined rectangles cannot be treated as complete coverage.
+fn join_touching(mut rects: Vec<[f64; 4]>, work: &mut usize) -> Result<Vec<[f64; 4]>, AuditError> {
     let mut again = true;
     while again {
         again = false;
         'pairs: for i in 0..rects.len() {
             for j in i + 1..rects.len() {
+                charge_path_work(work, 1)?;
                 let (a, b) = (rects[i], rects[j]);
                 let beside = a[1] == b[1] && a[3] == b[3] && a[0] <= b[2] && b[0] <= a[2];
                 let above = a[0] == b[0] && a[2] == b[2] && a[1] <= b[3] && b[1] <= a[3];
@@ -139,7 +138,7 @@ fn join_touching(mut rects: Vec<[f64; 4]>) -> Vec<[f64; 4]> {
             }
         }
     }
-    rects
+    Ok(rects)
 }
 
 /// The path under construction, as far as the audit cares about it: every closed rectangular
@@ -325,10 +324,7 @@ pub(crate) fn painted(rects: Vec<([f64; 4], i8)>, even_odd: bool, work: &mut usi
     };
     let (xs, ys) = (edges(0, 2), edges(1, 3));
     let cells = xs.len().saturating_sub(1).saturating_mul(ys.len().saturating_sub(1));
-    *work = work.saturating_add(cells.saturating_mul(rects.len()));
-    if *work > MAX_PATH_WORK {
-        return Err(AuditError::TooMuchPathWork);
-    }
+    charge_path_work(work, cells.saturating_mul(rects.len()))?;
     let filled = |cx: f64, cy: f64| {
         let inside = rects.iter().filter(|(r, _)| r[0] < cx && cx < r[2] && r[1] < cy && cy < r[3]);
         if even_odd { inside.count() % 2 == 1 } else { inside.map(|(_, w)| i64::from(*w)).sum::<i64>() != 0 }
@@ -395,7 +391,7 @@ struct Walker<'a> {
     pieces: &'a Pieces,
     out: Vec<FilledRect>,
     ops_seen: usize,
-    /// Grid cells times subpaths examined working out what compound paths paint ([`painted`]).
+    /// Work spent evaluating fill rules and joining rectangles on this page.
     path_work: usize,
     /// Decoded bytes and form entries left for the page, its forms included: spending either
     /// fails the audit.
@@ -432,7 +428,7 @@ impl<'a> Walker<'a> {
             // A skewed rectangle's box overstates any hole it cuts: count every rectangle as
             // painted, as past `MAX_EXACT_SUBPATHS`.
             let painted = if skewed { rects.into_iter().map(|(r, _)| r).collect() } else { painted(rects, even_odd, &mut self.path_work)? };
-            let painted = join_touching(painted);
+            let painted = join_touching(painted, &mut self.path_work)?;
             if self.out.len().saturating_add(painted.len()) > MAX_PAGE_RECTS {
                 return Err(AuditError::TooManyComparisons);
             }
@@ -802,4 +798,24 @@ pub fn filled_rects(doc: &Document, page: &Dict, blank_clips: &HashSet<usize>) -
     // decode budget, and the walk only ever needs the current one.
     w.walk_ops(ops(pieces.data()), &mut gs, &mut stack, &resources, 0, None)?;
     Ok(w.out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joining_filled_rectangles_shares_the_page_budget() {
+        let rects = vec![[0.0, 0.0, 1.0, 2.0], [1.0, 0.0, 2.0, 2.0]];
+        let mut work = MAX_PATH_WORK - 1;
+        assert_eq!(join_touching(rects, &mut work).ok(), Some(vec![[0.0, 0.0, 2.0, 2.0]]));
+
+        let disjoint = (0..65)
+            .map(|i| {
+                let x = f64::from(i) * 2.0;
+                [x, 0.0, x + 1.0, 1.0]
+            })
+            .collect();
+        assert!(matches!(join_touching(disjoint, &mut work), Err(AuditError::TooMuchPathWork)));
+    }
 }
