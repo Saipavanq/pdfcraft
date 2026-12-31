@@ -92,7 +92,7 @@ pub enum AuditError {
     Text(usize, String),
     #[error("content walk exceeded the operator bound")]
     TooManyOps,
-    #[error("filled paths overlap in more ways than the audit works out")]
+    #[error("filled path evaluation exceeded the audit work budget")]
     TooMuchPathWork,
     #[error("form XObjects nest deeper than the audit follows")]
     TooDeep,
