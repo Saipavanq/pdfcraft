@@ -3,6 +3,7 @@
 
 use pdfcraft_cos::{Dict, Document, ObjRef, Object, PdfString};
 
+use crate::lookup::scan_annots;
 use crate::{AnnotError, annots, page_ref, page_refs, set_annots};
 
 /// Where a link goes.
@@ -209,14 +210,15 @@ fn style_of(doc: &Document, d: &Dict) -> LinkStyle {
     }
 }
 
-/// Every link in the document.
+/// Links in page order. Shared arrays are listed on their first page only, and enumeration
+/// stops at the entry limit.
 pub fn list(doc: &Document) -> Vec<LinkItem> {
     let Ok(pages) = page_refs(doc) else { return Vec::new() };
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     let mut uri_budget = MAX_URI_BYTES;
-    for (pi, p) in pages.iter().enumerate() {
-        for (k, a) in annots(doc, *p).iter().enumerate() {
+    for (pi, list) in scan_annots(doc, &pages) {
+        for (k, a) in list.as_ref().iter().enumerate() {
             // One annotation object listed under several entries or pages is one link.
             if let Some(r) = a.as_ref()
                 && !seen.insert(r)
