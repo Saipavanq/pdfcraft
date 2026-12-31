@@ -1217,3 +1217,18 @@ fn a_redaction_marks_rect_holds_its_quads() {
     import(&mut dst, xml.as_bytes()).unwrap();
     assert_eq!(f64s(&dst, named(&dst, "r").get(b"Rect")), vec![10.0, 20.0, 90.0, 50.0]);
 }
+
+#[test]
+fn imported_redaction_outlines_each_removal_box() {
+    let xml = r#"<?xml version="1.0"?><xfdf xmlns="http://ns.adobe.com/xfdf/"><annots>
+        <redact page="0" name="r" rect="0,0,200,200" coords="20,30,60,70,30,20,70,60,110,130,150,170,120,120,160,160"/>
+    </annots></xfdf>"#;
+    let mut dst = pages(1);
+    import(&mut dst, xml.as_bytes()).unwrap();
+    let d = named(&dst, "r");
+    let ap = dst.resolve(sub_dict(&dst, &d, b"AP").get(b"N").unwrap());
+    let Object::Stream(ap) = ap.as_ref() else { panic!("no appearance") };
+    let content = String::from_utf8(ap.decoded().unwrap()).unwrap();
+    let outlines: Vec<_> = content.lines().filter(|line| line.ends_with(" h S")).collect();
+    assert_eq!(outlines, ["20 70 m 70 70 l 70 20 l 20 20 l h S", "110 170 m 160 170 l 160 120 l 110 120 l h S"]);
+}

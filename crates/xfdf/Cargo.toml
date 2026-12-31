@@ -13,6 +13,7 @@ craft-xfdf = { git = "https://github.com/storytold/craft-libs", rev = "9888a5855
 pdfcraft-cos = { workspace = true }
 pdfcraft-annot = { workspace = true }
 pdfcraft-forms = { workspace = true }
+pdfcraft-geom = { workspace = true }
 pdfcraft-model = { workspace = true }
 craft-csv = { workspace = true }
 craft-xml = { workspace = true }
