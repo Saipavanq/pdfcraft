@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, HashSet as NameSet};
 
 use super::listing::{Field, MAX_ENTRIES, MAX_FIELD_NAME_BYTES, MAX_FIELDS, MAX_NAME_BYTES};
-use super::{Dict, Document, HashSet, ObjRef, Object};
+use super::{Dict, Document, HashMap, HashSet, ObjRef, Object};
 
 /// What a lock covers (`/Action`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +151,11 @@ pub(super) fn locked_fields(doc: &Document, old: &Document, field: &Field, value
     if rules.is_empty() {
         return Locked::Kept;
     }
-    let Some(before) = form_fields(old) else { return Locked::Unchecked };
+    let Some((before, true)) = form_fields(old) else { return Locked::Unchecked };
+    let Some((now, covered)) = form_fields(doc) else { return Locked::Unchecked };
+    // Incomplete current coverage cannot prove that a lock was kept, but it does not erase a
+    // definite change to a field that was locked in the signed revision.
+    let unchanged = if covered { Locked::Kept } else { Locked::Unchecked };
     let mut locked_nodes = vec![false; before.nodes.len()];
     for rule in &rules {
         for (l, r) in locked_nodes.iter_mut().zip(rule.locks(&before)) {
@@ -162,9 +166,8 @@ pub(super) fn locked_fields(doc: &Document, old: &Document, field: &Field, value
     let is_locked = |entries: &[Entry]| entries.iter().any(|e| locked_nodes.get(e.node).copied().unwrap_or(false));
     let locked: Vec<&String> = before.fields.iter().filter(|(_, e)| is_locked(e)).map(|(n, _)| n).collect();
     if locked.is_empty() {
-        return Locked::Kept;
+        return unchanged;
     }
-    let Some(now) = form_fields(doc) else { return Locked::Unchecked };
     let mut same = Same { old, doc, left: MAX_COMPARED, assumed: HashSet::new() };
     let mut drawn_from_form = false;
     for name in locked {
@@ -212,7 +215,7 @@ pub(super) fn locked_fields(doc: &Document, old: &Document, field: &Field, value
             None => return Locked::Unchecked,
         }
     }
-    Locked::Kept
+    unchanged
 }
 
 /// One field dictionary in a walk of the form: its fully qualified name, and the one above it.
@@ -246,29 +249,28 @@ impl Form {
     }
 }
 
-/// The fields of `doc`'s form, or `None` when a cap stopped the walk (a field it did not read may
-/// be one a lock names). The caps are the signature listing's.
-fn form_fields(doc: &Document) -> Option<Form> {
-    let mut form = Form { acroform: None, nodes: Vec::new(), fields: BTreeMap::new() };
-    let Some(root) = doc.root() else { return Some(form) };
-    let Some(af) = doc.get(root).as_dict().and_then(|c| c.get(b"AcroForm")).map(|a| doc.resolve(a)) else { return Some(form) };
-    let af = match &*af {
-        Object::Dict(d) => d.clone(),
-        Object::Null => return Some(form),
+/// The fields of `doc`'s form and whether they cover its page widgets, or `None` if the field
+/// tree cannot be read within the comparison's limits.
+fn form_fields(doc: &Document) -> Option<(Form, bool)> {
+    let af = doc.root().and_then(|root| doc.get(root).as_dict()?.get(b"AcroForm").map(|a| doc.resolve(a)));
+    let acroform = match af.as_deref() {
+        Some(Object::Dict(d)) => Some(d.clone()),
+        None | Some(Object::Null) => None,
         _ => return None,
     };
-    let top = af.get(b"Fields").map(|f| doc.resolve(f));
-    form.acroform = Some(af);
-    let top: Vec<Object> = match top.as_deref() {
-        None | Some(Object::Null) => return Some(form),
-        Some(Object::Array(a)) => a.clone(),
-        Some(_) => return None,
+    let top = acroform.as_ref().and_then(|af| af.get(b"Fields")).map(|f| doc.resolve(f));
+    let top = match top.as_deref() {
+        None | Some(Object::Null) => &[],
+        Some(Object::Array(a)) => a.as_slice(),
+        _ => return None,
     };
+    let mut form = Form { acroform, nodes: Vec::new(), fields: BTreeMap::new() };
     let (mut fields_left, mut entries_left, mut names_left) = (MAX_FIELDS, MAX_ENTRIES, MAX_NAME_BYTES);
     let mut seen: HashSet<ObjRef> = HashSet::new();
+    let mut widget_owners = HashMap::new();
     let mut stack: Vec<(Object, Option<usize>, usize)> = Vec::new();
     entries_left = entries_left.checked_sub(top.len())?;
-    for f in top.into_iter().rev() {
+    for f in top.iter().rev().cloned() {
         stack.push((f, None, 0));
     }
     while let Some((o, parent, depth)) = stack.pop() {
@@ -309,6 +311,11 @@ fn form_fields(doc: &Document) -> Option<Form> {
             if kd.contains(b"T") || kd.contains(b"Kids") {
                 sub.push(k);
             } else {
+                if let Some(r) = k.as_ref()
+                    && widget_owners.insert(r, o.as_ref()).is_some_and(|owner| owner != o.as_ref())
+                {
+                    return None;
+                }
                 widgets.push(kd.clone());
             }
         }
@@ -317,7 +324,53 @@ fn form_fields(doc: &Document) -> Option<Form> {
         }
         form.fields.entry(name).or_default().push(Entry { node, widgets });
     }
-    Some(form)
+    let covered = check_page_widgets(doc, &seen, &widget_owners).is_some();
+    Some((form, covered))
+}
+
+/// The form reader also adopts widgets from page annotations and attaches nameless widgets by
+/// `/Parent`. Before trusting a tree-only comparison, require those widgets to be represented
+/// under the same owner. If the page walk runs out of budget, coverage is unknown.
+fn check_page_widgets(doc: &Document, fields: &HashSet<ObjRef>, owners: &HashMap<ObjRef, Option<ObjRef>>) -> Option<()> {
+    let top = doc.root().and_then(|r| doc.get(r).as_dict()?.reference(b"Pages"));
+    let mut pages: Vec<ObjRef> = top.into_iter().collect();
+    let mut seen = HashSet::new();
+    // Charge all entries, even repeats or non-references, before visiting or queuing them.
+    let mut left = MAX_COMPARED;
+    while let Some(r) = pages.pop() {
+        if !seen.insert(r) {
+            continue;
+        }
+        let page = doc.get(r);
+        let Some(d) = page.as_dict() else { continue };
+        if let Some(kids) = d.get(b"Kids").filter(|_| d.name(b"Type") != Some(b"Page")) {
+            let indirect = kids.as_ref().map(|_| doc.resolve(kids));
+            if let Some(kids) = indirect.as_deref().unwrap_or(kids).as_array() {
+                left = left.checked_sub(kids.len())?;
+                pages.extend(kids.iter().filter_map(Object::as_ref));
+            }
+            continue;
+        }
+        let Some(annots) = d.get(b"Annots") else { continue };
+        let indirect = annots.as_ref().map(|_| doc.resolve(annots));
+        let Some(annots) = indirect.as_deref().unwrap_or(annots).as_array() else { continue };
+        left = left.checked_sub(annots.len())?;
+        for r in annots.iter().filter_map(Object::as_ref) {
+            let widget = doc.get(r);
+            let Some(d) = widget.as_dict().filter(|d| d.name(b"Subtype") == Some(b"Widget")) else { continue };
+            let covered = if d.contains(b"T") {
+                fields.contains(&r)
+            } else if let Some(parent) = d.reference(b"Parent") {
+                owners.get(&r) == Some(&Some(parent))
+            } else {
+                fields.contains(&r) || owners.contains_key(&r)
+            };
+            if !covered {
+                return None;
+            }
+        }
+    }
+    Some(())
 }
 
 /// Entries a field's own dictionary is compared without: the tree's links, which change when a
@@ -635,6 +688,40 @@ startxref
 
     fn at(num: u32) -> ObjRef {
         ObjRef { num, generation: 0 }
+    }
+
+    #[test]
+    fn incomplete_page_widget_coverage_leaves_locks_unchecked() {
+        let field = sig_field(None);
+        let value = field_mdp("Include", &["amount"]);
+        let form = |fields: &str, kids: &str| {
+            open(write_pdf(&[
+                &format!("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [{fields}] >> >>"),
+                "<< /Type /Pages /Kids [3 0 R] >>",
+                "<< /Type /Page /Annots 6 0 R >>",
+                &format!("<< /FT /Tx /T (amount) /Kids [{kids}] >>"),
+                "<< /Subtype /Widget /Parent 4 0 R /Rect [0 0 100 20] >>",
+                "[5 0 R]",
+            ]))
+        };
+        let complete = form("4 0 R", "5 0 R");
+        assert_eq!(locked_fields(&complete, &complete, &field, &value), Locked::Kept);
+        let no_acroform = open(write_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] >>",
+            "<< /Type /Page /Annots [4 0 R] >>",
+            "<< /Subtype /Widget /FT /Tx /T (amount) /Rect [0 0 100 20] >>",
+        ]));
+        for incomplete in [form("", "5 0 R"), form("4 0 R", ""), no_acroform] {
+            assert_eq!(locked_fields(&complete, &incomplete, &field, &value), Locked::Unchecked);
+            assert_eq!(locked_fields(&incomplete, &complete, &field, &value), Locked::Changed);
+        }
+        // The current tree can still match the signed tree while the page has another widget.
+        let extra_widget = revised(&complete, |doc| {
+            let widget = doc.add(Object::Dict(dict(vec![("Subtype", Object::name("Widget")), ("Parent", Object::Ref(at(4)))])));
+            doc.set(at(6), Object::Array(vec![Object::Ref(at(5)), Object::Ref(widget)]));
+        });
+        assert_eq!(locked_fields(&extra_widget, &complete, &field, &value), Locked::Unchecked);
     }
 
     /// From review on #6763: a FieldMDP reference's `/Data` points at the catalog (ISO 32000-2
