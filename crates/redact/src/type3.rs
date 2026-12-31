@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use pdfcraft_content::Pieces;
 use pdfcraft_cos::{DecodeBudget, Dict, Document, ObjRef, Object};
 
-use crate::{RedactError, page_streams};
+use crate::{RedactError, interp::is_form, page_streams};
 
 const MAX_DEPTH: usize = 64;
 const MAX_HOLDERS: usize = 1_000_000;
@@ -214,7 +214,7 @@ fn prune_font_forms(doc: &mut Document, font_res: &Dict) -> Result<(), RedactErr
             return Err(RedactError::Refused("the forms a Type 3 font's resources draw nest deeper, or are more, than can be followed".into()));
         }
         let Object::Stream(form) = &*doc.get(form_ref) else { continue };
-        if form.dict.name(b"Subtype") != Some(b"Form") {
+        if !is_form(doc, &form.dict) {
             continue;
         }
         // A Form without resources of its own (no key, or `null`) draws through its caller's,
@@ -401,7 +401,7 @@ fn scan_xobject(
 ) -> Result<(), RedactError> {
     let xo = res_dict(ctx.doc, res, b"XObject");
     let Some(r) = xo.get(name).and_then(Object::as_ref) else { return Ok(()) };
-    if !matches!(&*ctx.doc.get(r), Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Form")) {
+    if !matches!(&*ctx.doc.get(r), Object::Stream(s) if is_form(ctx.doc, &s.dict)) {
         return Ok(());
     }
     scan_stream_object(ctx, res, holder_ref, r, current_font, depth)
@@ -497,7 +497,7 @@ fn add_soft_mask_ops(doc: &Document, res: &Dict, ops: &mut Vec<pdfcraft_content:
                 .last_name()
                 .and_then(|n| xobjects.get(n))
                 .and_then(Object::as_ref)
-                .filter(|r| matches!(&*doc.get(*r), Object::Stream(s) if s.dict.name(b"Subtype") == Some(b"Form"))),
+                .filter(|r| matches!(&*doc.get(*r), Object::Stream(s) if is_form(doc, &s.dict))),
             _ => None,
         };
         cursor += 1;
@@ -781,7 +781,7 @@ fn reachable_form_holders(doc: &Document, holders: &[(ObjRef, Vec<ObjRef>)]) -> 
             }
             let object = doc.get(reference);
             let Object::Stream(form) = &*object else { continue };
-            if form.dict.name(b"Subtype") != Some(b"Form") {
+            if !is_form(doc, &form.dict) {
                 continue;
             }
             if let Some(r) = form.dict.get(b"Resources").and_then(|ro| doc.resolve(ro).as_dict().cloned()) {

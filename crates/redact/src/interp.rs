@@ -33,6 +33,14 @@ use layers::strip_hidden_layers;
 use prune::{clip_out, extgstate_font, prune_form_resources};
 pub(crate) use prune::{prune, prune_patterns, prune_properties, resource_ops, unlink_doomed, unlink_pruned_patterns, unlink_undrawn};
 
+/// Classify a Form the same way as the content interpreter, including an indirect /Subtype.
+pub(crate) fn is_form(doc: &Document, dict: &Dict) -> bool {
+    dict.get(b"Subtype").is_some_and(|subtype| match subtype {
+        Object::Ref(_) => doc.resolve(subtype).as_name() == Some(b"Form"),
+        _ => subtype.as_name() == Some(b"Form"),
+    })
+}
+
 /// How deep this pass follows form XObjects. A form past it is removed rather than walked, which
 /// is the fail-safe choice for a redaction -- marked content inside a form we cannot read would
 /// otherwise survive -- but it also removes whatever else that form drew, marked or not. So the
