@@ -736,11 +736,9 @@ fn images_and_paths_under_a_region_are_checked_independently() {
 }
 
 #[test]
-fn a_shading_under_a_region_must_be_clipped() {
-    let sh =
-        b"<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 300 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>"
-            .to_vec();
-    let spec = || Spec { resources: "/Shading << /Sh1 7 0 R >>", extra: vec![sh.clone()], ..Spec::default() };
+fn a_shading_under_a_region_must_be_removed() {
+    let resources = "/Shading << /Sh1 << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 300 0] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>";
+    let spec = || Spec { resources, ..Spec::default() };
     let mut doc = marked_region(b"/Sh1 sh", spec());
     let (r, proof) = run(&mut doc);
     r.unwrap();

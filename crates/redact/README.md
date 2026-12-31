@@ -61,8 +61,10 @@ clear_marks(&mut doc, None)?;                        // remove marks without app
   filters, decoders and pixels alike) is refused
   and changes nothing: such an image can't be cleared, and removing it whole would take what no mark
   covers with it.
-- **vectors**: covered paths are removed; partly covered paths and shadings are clipped so
-  nothing paints inside the areas;
+- **vectors**: covered paths are removed; partly covered paths are clipped or removed;
+  direct shading paint (`sh`) in a redacted page or an intersecting Form is removed whole,
+  including its resource data. Apply is refused if that data would still be reachable in a
+  full save or if surviving content may still use the removed resource;
 - **form XObjects**: rewritten recursively into new objects (pages sharing the original keep it);
 - **annotations** whose rectangle overlaps (with their pop-ups and their replies, `/IRT`), and **form fields** with a
   widget under a mark. On a selected page, a non-popup annotation with no readable `/Rect`

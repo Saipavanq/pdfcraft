@@ -34,6 +34,7 @@ mod overlay;
 mod pattern_guard;
 pub mod patterns;
 pub mod sanitize;
+mod shading;
 mod tags;
 
 #[cfg(test)]
@@ -670,6 +671,7 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
         removed_appearances: HashSet::new(),
         appearance_scan_limit: false,
         pruned_patterns: Vec::new(),
+        retired_shadings: Vec::new(),
     };
     for &(pi, page_marks) in &groups {
         let page = pdfcraft_model::pages(doc).swap_remove(pi);
@@ -692,6 +694,7 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
         mut removed_appearances,
         mut appearance_scan_limit,
         pruned_patterns,
+        retired_shadings,
         ..
     } = applying;
 
@@ -890,6 +893,7 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     // now included, is a user of a dictionary too. Storing images again changes no page's content
     // or pattern cells, so the checks above hold for what follows.
     report.images_restored = globals::unshare(doc, &kept_before, &mut images)?;
+    shading::check_unreachable(doc, &retired_shadings)?;
     // What it doesn't scrub is counted, never changed.
     report.still_holding = elsewhere::find(doc, &removed_text, !removed_cut);
     // The previous revision still holds the removed content: the next save must rewrite, and the
@@ -923,6 +927,7 @@ struct Applying {
     appearance_scan_limit: bool,
     /// Pattern objects pruned from a page's resources, which page-tree nodes may still name.
     pruned_patterns: Vec<ObjRef>,
+    retired_shadings: Vec<Object>,
 }
 
 /// Whether a stream's `/PCHeaderFooter` entry `v` records the same header and footer as one of
@@ -940,7 +945,18 @@ fn redact_page_content(
     page: &pdfcraft_model::Page,
     rects: &[[f64; 4]],
 ) -> Result<(), RedactError> {
-    let Applying { report, doomed_xobjects, retired_properties, removed_text, removed_cut, removed_room, images, pruned_patterns, .. } = applying;
+    let Applying {
+        report,
+        doomed_xobjects,
+        retired_properties,
+        removed_text,
+        removed_cut,
+        removed_room,
+        images,
+        pruned_patterns,
+        retired_shadings,
+        ..
+    } = applying;
     // 1. Content.
     let mut budget = pdfcraft_cos::DecodeBudget::page();
     let (list, data) = page_streams_within(doc, &page.dict, pi, &mut budget)?;
@@ -979,6 +995,7 @@ fn redact_page_content(
     }
     doomed_xobjects.extend_from_slice(&out.doomed);
     retired_properties.extend(out.retired_properties);
+    retired_shadings.extend(out.retired_shadings);
     let mut new_list = list.clone();
     let mut changed = false;
     // Header and footer settings taken off a redacted stream (see below).
@@ -1064,6 +1081,15 @@ fn redact_page_content(
         let painted = if out.keeps_all_patterns { &out.patterns_seen } else { &out.patterns_painted };
         report.patterns_removed += interp::prune_patterns(doc, &mut res, &out.patterns_seen, painted, pruned_patterns);
         retired_properties.extend(interp::prune_properties(doc, &mut budget, &mut res, &cleaned_data)?);
+        retired_shadings.extend(shading::retire(
+            doc,
+            &mut budget,
+            &mut res,
+            &cleaned_data,
+            &out.removed_shadings,
+            Some(&page.dict),
+            out.keeps_all_patterns,
+        )?);
         type3::prune_type3_from_resources(doc, &mut budget, &mut res, &cleaned_data, Some(&page.dict))?;
         doc.update_dict(page.obj, |d| {
             d.set(b"Contents".to_vec(), Object::Array(new_list));

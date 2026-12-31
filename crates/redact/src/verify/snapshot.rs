@@ -376,7 +376,7 @@ impl Snapshot {
                 Finding::Text(n) => detail.push(format!("{n} glyph(s) still show inside the region (placed independently of the redaction)")),
                 Finding::Image => detail.push("an image still carries pixels under the region".into()),
                 Finding::Path => detail.push("a path still paints inside the region".into()),
-                Finding::Shading => detail.push("a shading still paints inside the region".into()),
+                Finding::Shading => detail.push("shading paint and its data remain in content checked for the region".into()),
                 Finding::Missing => detail.push("the page is missing from the output".into()),
                 Finding::Unverifiable(why) => detail.push((*why).to_string()),
             }

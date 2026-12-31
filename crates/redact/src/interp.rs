@@ -10,7 +10,7 @@
 //!   cleared in a copy of the image (or the image is removed when its codec can't be re-encoded);
 //!   inline images under a region are removed;
 //! - vectors: covered drawing paths are removed; clip-only paths covered by a mark become empty
-//!   clips, and a partial clip that cannot be kept safely is refused; shadings are clipped;
+//!   clips, and a partial clip that cannot be kept safely is refused; shadings are removed whole;
 //! - form XObjects under a region are rewritten recursively into new objects (copy-on-write, so
 //!   other pages using the original are untouched).
 //!
@@ -30,7 +30,7 @@ mod layers;
 mod prune;
 
 use layers::strip_hidden_layers;
-use prune::{clip_out, extgstate_font, prune_form_resources};
+use prune::{extgstate_font, prune_form_resources};
 pub(crate) use prune::{prune, prune_patterns, prune_properties, resource_ops, unlink_doomed, unlink_pruned_patterns, unlink_undrawn};
 
 /// How deep this pass follows form XObjects. A form past it is removed rather than walked, which
@@ -127,6 +127,9 @@ pub(crate) struct Output {
     /// dictionaries may name them too (an inherited or shared /Resources, or the caller's when a
     /// form has none of its own): [`unlink_doomed`] removes those entries.
     pub doomed: Vec<ObjRef>,
+    /// Names of removed shading operations that looked up their data in this scope.
+    pub removed_shadings: HashSet<Vec<u8>>,
+    pub retired_shadings: Vec<Object>,
     /// Pattern resource names a painting operator that survived the rewrite still uses. A name
     /// this scope saw selected but never painted with afterwards is pruned from the page's
     /// `/Resources /Pattern`, so a cell whose only drawing was redacted does not stay in the
@@ -594,7 +597,14 @@ impl Walk {
             }
             b"Tj" | b"TJ" | b"'" | b"\"" => self.show_text(scope, op, piece),
             b"BI" => Self::inline_image(&self.gs, scope, &mut self.out, op, piece),
-            b"sh" if scope.mode == Mode::Apply => Self::shading(&self.gs, scope, &mut self.clipped, op, piece),
+            b"sh" if scope.mode == Mode::Apply && !scope.rects.is_empty() => {
+                if let Some(name) = op.last_name() {
+                    self.out.removed_shadings.insert(name.to_vec());
+                }
+                piece.changed = true;
+                scope.report.paths_removed += 1;
+                None
+            }
             b"Do" => self.draw_xobject(doc, scope, resources, op, piece),
             // `/Name scn` selects a pattern as the fill colour; numbers select a plain colour
             // and clear it. `cs` with a space other than /Pattern clears it too.
@@ -930,19 +940,6 @@ impl Walk {
         }
         scope.report.images_removed += 1;
         piece.changed = true;
-        None
-    }
-
-    /// A shading fills the current clip: the regions are clipped out. Removing hidden content has
-    /// no regions, so the shading and its name stay as they are.
-    fn shading(gs: &Gs, scope: &Scope<'_>, clipped: &mut HashSet<usize>, op: Op, piece: &mut Piece) -> Option<Op> {
-        let Some(c) = clip_out(scope.rects, &gs.ctm, [-1e6, -1e6, 1e6, 1e6]).filter(|c| !c.is_empty()) else { return Some(op) };
-        piece.changed = true;
-        clipped.insert(op.span.start);
-        piece.ops.push(Op::new("q", vec![]));
-        piece.ops.extend(c);
-        piece.ops.push(op);
-        piece.ops.push(Op::new("Q", vec![]));
         None
     }
 
@@ -1318,7 +1315,7 @@ fn xobject(
             let res = own.clone().unwrap_or_else(|| resources.clone());
             let saved_fonts = std::mem::take(&mut scope.fonts);
             scope.depth += 1;
-            let inner = process_from(doc, scope, std::slice::from_ref(&data), &res, Gs { ctm: fctm, ..gs.clone() });
+            let mut inner = process_from(doc, scope, std::slice::from_ref(&data), &res, Gs { ctm: fctm, ..gs.clone() });
             scope.depth -= 1;
             scope.fonts = saved_fonts;
             out.residue += inner.residue;
@@ -1328,6 +1325,10 @@ fn xobject(
             out.unparsed |= inner.unparsed;
             out.doomed.extend_from_slice(&inner.doomed);
             out.retired_properties.extend(inner.retired_properties);
+            out.retired_shadings.append(&mut inner.retired_shadings);
+            if own.is_none() {
+                out.removed_shadings.extend(inner.removed_shadings.iter().cloned());
+            }
             // A Type 3 glyph without resources shown inside the form may paint with the page's
             // patterns (the renderer resolves its names there), whether or not the form has
             // /Resources of its own.
@@ -1379,6 +1380,21 @@ fn xobject(
                 if let Err(error) = prune_form_resources(doc, &mut scope.budget, &mut cleaned_res, content) {
                     out.error = Some(error);
                     return None;
+                }
+                match crate::shading::retire(
+                    doc,
+                    &mut scope.budget,
+                    &mut cleaned_res,
+                    content,
+                    &inner.removed_shadings,
+                    None,
+                    inner.keeps_all_patterns,
+                ) {
+                    Ok(retired) => out.retired_shadings.extend(retired),
+                    Err(error) => {
+                        out.error = Some(error);
+                        return None;
+                    }
                 }
                 // No page: annotation appearances draw through a page's resources, never through a
                 // form's. The form's own soft masks are still counted.
@@ -1446,6 +1462,6 @@ fn extgstate_type3_inherits(doc: &Document, ext_gstates: &Dict, name: &[u8]) -> 
 
 /// A Type 3 font whose glyph descriptions use the resources of whatever shows them: no
 /// `/Resources`, or `/Resources null`, which is the same thing.
-fn type3_without_resources(doc: &Document, font: &Dict) -> bool {
+pub(super) fn type3_without_resources(doc: &Document, font: &Dict) -> bool {
     font.name(b"Subtype") == Some(b"Type3") && font.get(b"Resources").is_none_or(|r| matches!(&*doc.resolve(r), Object::Null))
 }

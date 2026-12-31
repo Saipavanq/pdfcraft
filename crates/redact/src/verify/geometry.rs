@@ -41,7 +41,7 @@ pub(super) struct Geo<'a> {
 }
 
 /// What still paints inside `regions` on a page of the output (the overlay boxes excepted):
-/// images with pixels there, paths and shadings not clipped away from there.
+/// images with pixels there, paths not clipped away from there, and retained shading paint.
 pub(super) fn check_geometry(doc: &Document, page: &Dict, regions: &[[f64; 4]], ctx: &Ctx) -> Vec<(usize, Finding)> {
     let unverifiable = |why: &'static str| (0..regions.len()).map(|i| (i, Finding::Unverifiable(why))).collect();
     // The redaction boxes are painted on purpose.
@@ -177,9 +177,8 @@ impl Geo<'_> {
                 }
                 b"sh" => {
                     for i in 0..self.regions.len() {
-                        if self.unclipped(i, [f64::MIN, f64::MIN, f64::MAX, f64::MAX], &gs) {
-                            self.report(i, Finding::Shading);
-                        }
+                        // A visibility clip leaves the original shading data recoverable.
+                        self.report(i, Finding::Shading);
                     }
                 }
                 b"BI" => {
