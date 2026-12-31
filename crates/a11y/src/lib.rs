@@ -652,7 +652,7 @@ pub fn check(doc: &Document, options: &Options) -> Report {
             results.push(RuleResult { rule, status: Status::Skipped, findings: Vec::new() });
             continue;
         }
-        if rule.manual() {
+        if rule.manual() || (tree_rules.text_incomplete && rule.category() == Category::AlternateText) {
             results.push(RuleResult { rule, status: Status::Manual, findings: Vec::new() });
             continue;
         }
@@ -668,11 +668,11 @@ pub fn check(doc: &Document, options: &Options) -> Report {
                 let n = found.len();
                 (found, n)
             }
-            _ => tree_rules.remove(&rule).unwrap_or_default(),
+            _ => tree_rules.rules.remove(&rule).unwrap_or_default(),
         };
         if rule.category() == Category::AlternateText && findings.iter().any(|f| f.object.is_some()) {
             let bounds = figure_bounds.get_or_insert_with(|| {
-                figures(doc)
+                alt::figures_with_bounds(doc, None)
                     .into_iter()
                     .filter_map(|figure| {
                         let (page, bbox) = (figure.page?, figure.bbox?);

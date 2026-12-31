@@ -401,7 +401,11 @@ pub fn figures(doc: &Document) -> Vec<Figure> {
 }
 
 pub(crate) fn figures_with_budget(doc: &Document, limit: usize) -> Vec<Figure> {
-    let mut budget = TextBudget::new(limit);
+    figures_with_bounds(doc, Some(TextBudget::new(limit)))
+}
+
+/// Without a text budget, collect coordinates for the checker without reading alternate text.
+pub(crate) fn figures_with_bounds(doc: &Document, mut budget: Option<TextBudget>) -> Vec<Figure> {
     let Some(root) = tree_root(doc) else { return Vec::new() };
     let role_map = root.get(b"RoleMap").map(|o| doc.resolve(o)).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
     let pages = pdfcraft_model::pages(doc);
@@ -425,11 +429,13 @@ pub(crate) fn figures_with_budget(doc: &Document, limit: usize) -> Vec<Figure> {
     figures
         .into_iter()
         .map(|(e, page)| {
-            budget.omitted = false;
-            let alt = e.dict.get(b"Alt").and_then(|o| with_resolved(doc, o, |o| budget.string(o)));
+            let alt = budget.as_mut().and_then(|budget| {
+                budget.omitted = false;
+                e.dict.get(b"Alt").and_then(|o| with_resolved(doc, o, |o| budget.string(o)))
+            });
             let on_page = page.and_then(|p| bounds.get(&p));
             let bbox = on_page.and_then(|b| mcids(doc, &e.dict).iter().filter_map(|id| b.get(id)).fold(None, |acc, b| Some(union(acc, *b))));
-            Figure { obj: e.object, page, alt, text_truncated: budget.omitted, bbox }
+            Figure { obj: e.object, page, alt, text_truncated: budget.as_ref().is_some_and(|budget| budget.omitted), bbox }
         })
         .collect()
 }
