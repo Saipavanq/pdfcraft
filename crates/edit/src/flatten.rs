@@ -351,7 +351,15 @@ fn undrawn_on(doc: &Document, all: &[pdfcraft_model::Page], pages: &[usize], whi
 }
 
 /// Ensure comments without stored appearances have appearances generated before flattening.
-fn prepare_appearances(doc: &mut Document, list: &[Object], which: Which, retained: &HashSet<ObjRef>, usable_properties: bool) {
+fn prepare_appearances(
+    doc: &mut Document,
+    page: &pdfcraft_model::Page,
+    list: &[Object],
+    which: Which,
+    retained: &HashSet<ObjRef>,
+    usable_properties: bool,
+) {
+    let crop = page.crop(doc);
     for entry in list {
         let Some(r) = entry.as_ref() else { continue };
         if retained.contains(&r) {
@@ -370,7 +378,7 @@ fn prepare_appearances(doc: &mut Document, list: &[Object], which: Which, retain
         // A subtype this build cannot draw fails here and is kept below, so the comment is not
         // deleted with nothing drawn in its place. (Text the standard fonts can't draw was
         // refused before anything changed: `undrawn_on`.)
-        let _ = pdfcraft_annot::set_appearance(doc, r);
+        let _ = pdfcraft_annot::set_appearance_on_page(doc, r, crop);
     }
 }
 
@@ -481,7 +489,7 @@ fn flatten_in(doc: &mut Document, pages: &[usize], which: Which) -> Result<usize
         // A viewer draws many comments from their dictionary even when the file stores no
         // appearance (notes, FreeText, ink, stamps…). Build the appearance it would show, so
         // flattening keeps a comment that still has ink on screen instead of deleting it.
-        prepare_appearances(doc, &list, which, &retained.refs, existing_properties.is_some());
+        prepare_appearances(doc, &page, &list, which, &retained.refs, existing_properties.is_some());
         for (k, entry) in list.iter().enumerate() {
             let obj = doc.resolve(entry);
             let Some(d) = obj.as_dict() else { continue };
