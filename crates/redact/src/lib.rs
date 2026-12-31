@@ -112,6 +112,9 @@ pub enum RedactError {
         "the document's tags can't be cleaned completely (an element written in place, or a structure tree too large or too deep to follow); the operation was refused"
     )]
     Tags,
+    /// A redacted widget or its field would still be written by a full save.
+    #[error("a form field under a redaction mark could not be removed completely; nothing was changed")]
+    RetainedFormField,
     /// Objects written in place nest deeper than hidden information is followed, so its removal
     /// could not be shown complete.
     #[error("the document's objects nest too deeply to remove hidden information completely; the operation was refused")]
@@ -659,6 +662,7 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     let mut applying = Applying {
         report,
         doomed_fields: Vec::new(),
+        retired_form_objects: HashSet::new(),
         doomed_xobjects: Vec::new(),
         retired_properties: Vec::new(),
         widget_owner,
@@ -683,6 +687,8 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     let Applying {
         mut report,
         doomed_fields,
+        mut retired_form_objects,
+        widget_owner,
         doomed_xobjects,
         retired_properties,
         mut removed_everywhere,
@@ -787,6 +793,8 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     // A widget written in place on another page names its deleted field through `/Parent`, which
     // would keep the field and its value in the file: it goes with the field.
     if !doomed_fields.is_empty() {
+        retired_form_objects.extend(doomed_fields.iter().copied());
+        retired_form_objects.extend(widget_owner.iter().filter(|(_, f)| doomed_fields.contains(f)).map(|(w, _)| *w));
         for p in pdfcraft_model::pages(doc) {
             let annots = annots_of(doc, &p.dict);
             let kept: Vec<Object> = annots
@@ -890,6 +898,14 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
     // now included, is a user of a dictionary too. Storing images again changes no page's content
     // or pattern cells, so the checks above hold for what follows.
     report.images_restored = globals::unshare(doc, &kept_before, &mut images)?;
+    // The form reader can omit a deep or malformed field, and deletion can miss a
+    // reference. Check what the writer would retain, including references outside /Annots.
+    if !retired_form_objects.is_empty() {
+        let reachable = pdfcraft_cos::reachable_objects(doc)?;
+        if retired_form_objects.iter().any(|r| reachable.contains(&r.num)) {
+            return Err(RedactError::RetainedFormField);
+        }
+    }
     // What it doesn't scrub is counted, never changed.
     report.still_holding = elsewhere::find(doc, &removed_text, !removed_cut);
     // The previous revision still holds the removed content: the next save must rewrite, and the
@@ -902,6 +918,7 @@ fn apply_within(doc: &mut Document, pages: Option<&[usize]>, images: pdfcraft_co
 struct Applying {
     report: Report,
     doomed_fields: Vec<ObjRef>,
+    retired_form_objects: HashSet<ObjRef>,
     /// The original image and form XObjects the rewrite drops or replaces, on any page.
     doomed_xobjects: Vec<ObjRef>,
     retired_properties: Vec<Object>,
@@ -1092,7 +1109,9 @@ fn remove_page_annotations(
     rects: &[[f64; 4]],
     page_marks: &[&Mark],
 ) -> Result<(), RedactError> {
-    let Applying { report, doomed_fields, widget_owner, removed_everywhere, removed_appearances, appearance_scan_limit, .. } = applying;
+    let Applying {
+        report, doomed_fields, retired_form_objects, widget_owner, removed_everywhere, removed_appearances, appearance_scan_limit, ..
+    } = applying;
     // 2. Annotations: the marks, and whatever lies under them (with their pop-ups). An entry
     // written in place (a dictionary in `/Annots`, not a reference) is judged like any other: its
     // `/Contents` and `/IRT` stay in the file for as long as the page lists it.
@@ -1153,10 +1172,17 @@ fn remove_page_annotations(
                 None => inline_gone[i] = true,
             }
             if kind == b"Widget" {
-                // A widget written in place has no reference of its own; its `/Parent` is the field,
-                // even one no referenced widget belongs to (it then has no entry in `widget_owner`).
-                // Step 3 deletes only what the form lists as a field, so any `/Parent` is safe here.
-                let owner = r.and_then(|r| widget_owner.iter().find(|(w, _)| *w == r).map(|(_, f)| *f)).or_else(|| d.reference(b"Parent"));
+                // Keep the widget and its explicit parent in the final check even when
+                // the bounded form reader cannot identify the owner. An inline widget
+                // has no reference of its own, but its parent can still hold the value.
+                let parent = d.reference(b"Parent");
+                retired_form_objects.extend(r);
+                let mapped_owner = r.and_then(|r| widget_owner.iter().find(|(w, _)| *w == r).map(|(_, f)| *f));
+                // For a merged field and widget, /Parent is a group, which can legitimately stay.
+                if mapped_owner.is_none() || mapped_owner != r {
+                    retired_form_objects.extend(parent);
+                }
+                let owner = mapped_owner.or(parent);
                 if let Some(field) = owner
                     && !doomed_fields.contains(&field)
                 {

@@ -522,6 +522,7 @@ fn removed_text_kept_for_the_metadata_check_is_bounded_per_document() {
     let mut applying = Applying {
         report: Report::default(),
         doomed_fields: Vec::new(),
+        retired_form_objects: HashSet::new(),
         doomed_xobjects: Vec::new(),
         retired_properties: Vec::new(),
         widget_owner: Vec::new(),
@@ -7498,6 +7499,35 @@ fn an_unlisted_widget_field_action_is_counted() {
     let doc = pdf(objs);
     let counts: HashMap<Hidden, usize> = scan(&doc).into_iter().collect();
     assert!(counts[&Hidden::LinksActionsScripts] > 0, "{counts:?}");
+}
+
+#[test]
+fn an_overlapping_widget_with_a_field_beyond_the_read_limit_refuses_redaction() {
+    // Original synthetic form. Exercise both sides of the field reader's depth limit.
+    for depth in [64, 65] {
+        let leaf = 7 + depth;
+        let widget = leaf + 1;
+        let mut extra: Vec<_> = (7..leaf)
+            .map(|n| {
+                let parent = if n == 7 { String::new() } else { format!("/Parent {} 0 R", n - 1) };
+                format!("<< /T (group) {parent} /Kids [{} 0 R] >>", n + 1).into_bytes()
+            })
+            .collect();
+        extra.push(format!("<< /FT /Tx /T (field) /Parent {} 0 R /V (sample) /Kids [{widget} 0 R] >>", leaf - 1).into_bytes());
+        extra.push(format!("<< /Type /Annot /Subtype /Widget /Parent {leaf} 0 R /Rect [20 20 60 30] >>").into_bytes());
+        let mut doc = one_page(b"", "", extra);
+        doc.update_dict(doc.root().unwrap(), |d| d.set(b"AcroForm".to_vec(), fields_dict(&[7]))).unwrap();
+        doc.update_dict(ObjRef::new(3, 0), |d| d.set(b"Annots".to_vec(), Object::Array(vec![Object::Ref(ObjRef::new(widget, 0))]))).unwrap();
+        mark(&mut doc, 0, &[[10.0, 10.0, 70.0, 40.0]], "");
+        let before = doc.read_state();
+        let result = apply(&mut doc, None);
+        if depth == 64 {
+            assert_eq!(result.unwrap().fields, 1);
+        } else {
+            assert_eq!(result.unwrap_err(), RedactError::RetainedFormField);
+            assert!(before.matches(&doc), "refusal must leave the original document and mark intact");
+        }
+    }
 }
 
 #[test]
