@@ -105,11 +105,15 @@ fn page_with_inherited_boxes(doc: &Document, page: ObjRef) -> pdfcraft_model::Pa
 /// ([`with_direct_values`]). Pure from the dictionary, the objects it points at and the page, so
 /// [`AppearanceCache`] can reuse it.
 fn build_appearance(doc: &Document, d: &Dict, direct: &Dict, page: Option<[f64; 4]>) -> Option<Stream> {
+    build_appearance_within(doc, d, direct, page, &mut appearance::QuadBudget::unlimited())
+}
+
+fn build_appearance_within(doc: &Document, d: &Dict, direct: &Dict, page: Option<[f64; 4]>, quads: &mut appearance::QuadBudget) -> Option<Stream> {
     // References followed first. Where that turns up something the builder doesn't draw (a
     // cloudy `/BE` on a square), the drawing made without them stays, rather than none.
-    let mut stream = match appearance::build_on_page(doc, direct, page) {
+    let mut stream = match appearance::build_on_page_within(doc, direct, page, quads) {
         Some(stream) => stream,
-        None if !std::ptr::eq(direct, d) => appearance::build_on_page(doc, d, page)?,
+        None if !std::ptr::eq(direct, d) => appearance::build_on_page_within(doc, d, page, quads)?,
         None => return None,
     };
     // Picture-stamp restyling must retain the placement's page-axis correction.
@@ -390,6 +394,12 @@ pub fn with_missing_appearances(doc: &Document) -> Option<Document> {
 /// dictionary is unchanged since the cached build keep their stored appearance instead of
 /// redrawing it. See [`AppearanceCache`] for when entries stay valid.
 pub fn with_missing_appearances_cached(doc: &Document, cache: &mut AppearanceCache) -> Option<Document> {
+    // Bound fresh path generation separately from array reads: one squiggly edge can emit
+    // thousands of vertices. Reused streams are already bounded by the cache's byte limit.
+    with_missing_appearances_within(doc, cache, appearance::QuadBudget::new(PASS_BUDGET, 1 << 20))
+}
+
+pub(crate) fn with_missing_appearances_within(doc: &Document, cache: &mut AppearanceCache, mut quads: appearance::QuadBudget) -> Option<Document> {
     let mut copy: Option<Document> = None;
     // An annotation listed more than once, on one page or several, is drawn once. `has_normal`
     // reads `doc`, which never gets the appearance, so every repeat used to add another stream to
@@ -427,7 +437,21 @@ pub fn with_missing_appearances_cached(doc: &Document, cache: &mut AppearanceCac
                 appearance::display_stamp(&bare)
             };
             let direct = with_direct_values_within(doc, &d, &mut budget);
-            let Some(stream) = build_appearance(doc, &d, &direct, crop).or_else(other_stamp) else { continue };
+            let Some(stream) = build_appearance_within(doc, &d, &direct, crop, &mut quads).or_else(other_stamp) else {
+                if d.name(b"Subtype") == Some(b"Highlight")
+                    && let Some(source) = d.get(b"QuadPoints")
+                    && !appearance::allow_highlight_fallback(doc, source, &mut quads)
+                {
+                    // Without /AP the renderer would otherwise draw directly from /QuadPoints.
+                    // Remove it from the display copy only, preserving the source annotation.
+                    copy.get_or_insert_with(|| doc.clone())
+                        .update_dict(r, |d| {
+                            d.remove(b"QuadPoints");
+                        })
+                        .ok();
+                }
+                continue;
+            };
             let built = Built::new(stream, &direct);
             cache.insert(r, crop, &built);
             // Fails only when `r` isn't a dictionary, which the build just ruled out.
