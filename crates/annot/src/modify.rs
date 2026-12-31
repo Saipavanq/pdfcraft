@@ -962,6 +962,9 @@ fn z_order(quad: [f64; 8]) -> Option<[f64; 8]> {
 const MAX_STORED_INK_POINTS: usize = 1_000_000;
 /// Most points the eraser densifies a drawing into before testing them against its path.
 const MAX_ERASE_SAMPLES: usize = 4_000_000;
+/// Most distance tests an erasure may need, even if every sample scans the whole path.
+/// This leaves the full sample allowance for clicks and paths of up to two segments.
+const MAX_ERASE_COMPARISONS: usize = 8_000_000;
 
 /// The strokes of an ink annotation's `/InkList`, at most [`MAX_STORED_INK_POINTS`] points.
 fn ink_strokes(doc: &Document, d: &Dict) -> Result<Vec<Vec<[f64; 2]>>, AnnotError> {
@@ -1611,7 +1614,8 @@ pub fn add_text_replacement(doc: &mut Document, replacement: TextReplacement<'_>
 
 /// The Eraser (Draw tools): remove the parts of drawing `(page, index)` within `radius` points
 /// of `path`, splitting strokes where they are cut. A drawing with nothing left is deleted.
-/// Returns whether anything was erased.
+/// Returns whether anything was erased. If the sample or comparison budget is exceeded, the
+/// drawing is left unchanged.
 pub fn erase_ink(doc: &mut Document, page: usize, index: usize, path: &[[f64; 2]], radius: f64, meta: &Meta) -> Result<bool, AnnotError> {
     let (_, r) = annot_ref(doc, page, index)?;
     unlocked(doc, r)?;
@@ -1619,7 +1623,16 @@ pub fn erase_ink(doc: &mut Document, page: usize, index: usize, path: &[[f64; 2]
     if d.name(b"Subtype") != Some(b"Ink") {
         return Err(AnnotError::Invalid("only drawings can be erased".into()));
     }
-    if path.is_empty() || !path.iter().all(|p| finite(p)) || !radius.is_finite() || radius <= 0.0 {
+    if path.is_empty() || !radius.is_finite() || radius <= 0.0 {
+        return Err(AnnotError::Invalid("invalid eraser path".into()));
+    }
+    let too_much_work = || AnnotError::Invalid("the drawing is too large to erase with this eraser path".into());
+    let checks_per_sample = (path.len() - 1).max(1);
+    let comparison_sample_limit = MAX_ERASE_COMPARISONS / checks_per_sample;
+    if comparison_sample_limit == 0 {
+        return Err(too_much_work());
+    }
+    if !path.iter().all(|p| finite(p)) {
         return Err(AnnotError::Invalid("invalid eraser path".into()));
     }
     let strokes = ink_strokes(doc, &d)?;
@@ -1639,15 +1652,24 @@ pub fn erase_ink(doc: &mut Document, page: usize, index: usize, path: &[[f64; 2]
     let mut kept: Vec<Vec<[f64; 2]>> = Vec::new();
     let mut erased = false;
     let mut samples = 0usize;
+    // Charge the worst case before generating samples, across all strokes. Dividing the
+    // comparison budget above avoids multiplying input sizes.
+    let mut charge = |count| {
+        samples = samples.saturating_add(count);
+        if samples > MAX_ERASE_SAMPLES {
+            return Err(AnnotError::Invalid("the drawing is too large to erase at this eraser size".into()));
+        }
+        if samples > comparison_sample_limit {
+            return Err(too_much_work());
+        }
+        Ok(())
+    };
     for s in &strokes {
         // Densify so long segments are cut where the eraser crosses them.
         let mut pts: Vec<[f64; 2]> = Vec::new();
         for w in s.windows(2) {
             let n = ((w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]) / (radius / 2.0)).ceil().clamp(1.0, 2000.0) as usize;
-            samples = samples.saturating_add(n);
-            if samples > MAX_ERASE_SAMPLES {
-                return Err(AnnotError::Invalid("the drawing is too large to erase at this eraser size".into()));
-            }
+            charge(n)?;
             for k in 0..n {
                 let t = k as f64 / n as f64;
                 pts.push([w[0][0] + (w[1][0] - w[0][0]) * t, w[0][1] + (w[1][1] - w[0][1]) * t]);
@@ -1655,10 +1677,7 @@ pub fn erase_ink(doc: &mut Document, page: usize, index: usize, path: &[[f64; 2]
         }
         if let Some(last) = s.last() {
             // The final point is a sample too.
-            samples = samples.saturating_add(1);
-            if samples > MAX_ERASE_SAMPLES {
-                return Err(AnnotError::Invalid("the drawing is too large to erase at this eraser size".into()));
-            }
+            charge(1)?;
             pts.push(*last);
         }
         let mut run: Vec<[f64; 2]> = Vec::new();
