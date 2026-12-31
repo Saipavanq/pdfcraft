@@ -110,8 +110,13 @@ pub(super) fn line_caption(d: &Dict) -> Option<String> {
     }
     let text = |key: &[u8]| d.get(key).and_then(Object::as_string).map(PdfString::to_text);
     let raw = text(b"Contents").filter(|t| !t.trim().is_empty()).or_else(|| text(b"RC").map(|rc| rich_plain(&rc)))?;
-    let words: Vec<&str> = raw.split_whitespace().collect();
-    let caption: String = words.join(" ").chars().filter(|c| !c.is_control()).take(MAX_CAPTION_CHARS).collect();
+    let caption: String = raw
+        .split_whitespace()
+        .enumerate()
+        .flat_map(|(i, word)| (i != 0).then_some(' ').into_iter().chain(word.chars()))
+        .filter(|c| !c.is_control())
+        .take(MAX_CAPTION_CHARS)
+        .collect();
     (!caption.is_empty()).then_some(caption)
 }
 
