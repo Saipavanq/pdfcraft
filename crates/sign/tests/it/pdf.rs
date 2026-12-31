@@ -3810,10 +3810,9 @@ fn certify_level_one_forbids_adding_signature_fields_or_counter_signing() {
     assert_eq!(first_p2.status, Status::Valid, "{:?}", first_p2.modification);
 }
 
-/// Fields that name one signature value are listed each, under their own name, with the verdict
-/// the value earned once.
+/// A field added after signing cannot inherit another field's verified signature.
 #[test]
-fn fields_sharing_a_signature_value_are_listed_with_one_verdict() {
+fn a_shared_signature_value_requires_binding_to_each_field() {
     let id = pkcs12::open(&data("rsa-aes.p12"), "test").unwrap();
     let trust = TrustStore { certs: vec![id.certificate.clone()], ..TrustStore::default() };
     let signed = pdfcraft_sign::sign(&open(&fixture()), &id, &SignOptions { field: Some("Approval".into()), ..opts() }).unwrap();
@@ -3839,7 +3838,11 @@ fn fields_sharing_a_signature_value_are_listed_with_one_verdict() {
     let list = signatures(&open(&shared), &shared, &trust);
     let (a, b) = (list.iter().find(|s| s.field == "Approval").unwrap(), list.iter().find(|s| s.field == "Twin").unwrap());
     assert!(a.signed && b.signed);
-    assert_eq!((a.status, &a.modification, &a.signer, a.signed_len), (b.status, &b.modification, &b.signer, b.signed_len));
+    assert_eq!(a.status, Status::Valid, "{:?}", a.details);
+    assert_eq!(a.signed_len, signed.len());
+    assert_eq!(b.status, Status::Invalid, "{:?}", b.details);
+    assert_eq!(b.signed_len, 0);
+    assert!(b.certificate.is_none());
 }
 
 #[test]
