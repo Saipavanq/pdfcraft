@@ -4992,6 +4992,29 @@ fn actions_are_removed_from_an_indirect_kids_array() {
 }
 
 #[test]
+fn tiny_off_page_text_is_counted_and_removed() {
+    use crate::sanitize::{Hidden, remove_hidden, sanitize, scan_only};
+
+    let which = [Hidden::HiddenText];
+    // Synthetic content: tiny text on and off the page, plus collapsed bounds on its edge.
+    let doc = one_page(b"BT /F1 0.001 Tf 20 20 Td (Inside) Tj 300 0 Td (Outside) Tj /F1 0 Tf 1 0 0 1 300 20 Tm (Edge) Tj ET", "", vec![]);
+    assert_eq!(scan_only(&doc, &which), [(Hidden::HiddenText, "Outside".len())]);
+
+    for all in [false, true] {
+        let mut cleaned = doc.clone();
+        let removed = if all { sanitize(&mut cleaned) } else { remove_hidden(&mut cleaned, &which) }.unwrap();
+        assert_eq!(removed, [(Hidden::HiddenText, "Outside".len())]);
+        assert!(cleaned.full_save_required());
+
+        let saved = write_full(&cleaned, &SaveOptions::default()).unwrap();
+        let reopened = Document::open(Arc::new(saved)).unwrap();
+        let c = content(&reopened, 0);
+        assert!(c.contains("(Inside)") && c.contains("(Edge)") && !c.contains("Outside"), "{c}");
+        assert_eq!(scan_only(&reopened, &which), [(Hidden::HiddenText, 0)]);
+    }
+}
+
+#[test]
 fn hidden_information_is_counted_and_removed() {
     use crate::sanitize::{Hidden, remove_hidden, sanitize, scan};
     let mut doc = hidden_fixture();

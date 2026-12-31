@@ -1055,7 +1055,13 @@ fn show(scope: &mut Scope<'_>, gs: &Gs, tm: &mut Matrix, items: &[Object]) -> (V
                         // Invisible (Tr 3) and clip-only (Tr 7) text, or text wholly off the page.
                         Some(page) => {
                             let degenerate = b[2] - b[0] < 0.01 && b[3] - b[1] < 0.01;
-                            matches!(gs.render_mode, 3 | 7) || !(overlaps(page, b, 0.0) || degenerate)
+                            // Keep tiny or collapsed bounds that touch the page, including its edges.
+                            let on_page = if degenerate {
+                                b[2] >= page[0] && b[0] <= page[2] && b[3] >= page[1] && b[1] <= page[3]
+                            } else {
+                                overlaps(page, b, 0.0)
+                            };
+                            matches!(gs.render_mode, 3 | 7) || !on_page
                         }
                         None => {
                             rects = scope.glyph_rects(b, origin);
