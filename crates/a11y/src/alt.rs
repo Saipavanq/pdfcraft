@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet};
 use pdfcraft_content::Matrix;
 use pdfcraft_cos::{DecodeBudget, Dict, Document, ObjRef, Object, PdfString, Stream};
 
+use crate::inspection_text::{MAX_INSPECTION_TEXT_BYTES, TextBudget, with_resolved};
+
 /// A Figure element (after the role map).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Figure {
@@ -13,6 +15,8 @@ pub struct Figure {
     /// 0-based page of its content.
     pub page: Option<usize>,
     pub alt: Option<String>,
+    /// Alternate text was omitted by the inspection budget.
+    pub text_truncated: bool,
     /// Where its content is drawn, in user space (images, forms and paths it marks).
     pub bbox: Option<[f64; 4]>,
 }
@@ -390,13 +394,18 @@ pub(crate) fn content_bboxes(doc: &Document, page: &Dict, ids: &HashSet<i64>) ->
     out
 }
 
-/// The figures, in document order.
+/// The figures, in document order. Alternate text beyond the listing's budget is omitted
+/// and the affected figures carry `text_truncated`.
 pub fn figures(doc: &Document) -> Vec<Figure> {
-    figures_with_bounds(doc, true)
+    figures_with_budget(doc, MAX_INSPECTION_TEXT_BYTES)
 }
 
-/// The checker only needs coordinates to locate findings, so it skips reading alternate text.
-pub(crate) fn figures_with_bounds(doc: &Document, read_alt: bool) -> Vec<Figure> {
+pub(crate) fn figures_with_budget(doc: &Document, limit: usize) -> Vec<Figure> {
+    figures_with_bounds(doc, Some(TextBudget::new(limit)))
+}
+
+/// Without a text budget, collect coordinates for the checker without reading alternate text.
+pub(crate) fn figures_with_bounds(doc: &Document, mut budget: Option<TextBudget>) -> Vec<Figure> {
     let Some(root) = tree_root(doc) else { return Vec::new() };
     let role_map = root.get(b"RoleMap").map(|o| doc.resolve(o)).and_then(|o| o.as_dict().cloned()).unwrap_or_default();
     let pages = pdfcraft_model::pages(doc);
@@ -420,10 +429,13 @@ pub(crate) fn figures_with_bounds(doc: &Document, read_alt: bool) -> Vec<Figure>
     figures
         .into_iter()
         .map(|(e, page)| {
-            let alt = if read_alt { e.dict.get(b"Alt").map(|o| doc.resolve(o)).and_then(|o| o.as_string().map(|s| s.to_text())) } else { None };
+            let alt = budget.as_mut().and_then(|budget| {
+                budget.omitted = false;
+                e.dict.get(b"Alt").and_then(|o| with_resolved(doc, o, |o| budget.string(o)))
+            });
             let on_page = page.and_then(|p| bounds.get(&p));
             let bbox = on_page.and_then(|b| mcids(doc, &e.dict).iter().filter_map(|id| b.get(id)).fold(None, |acc, b| Some(union(acc, *b))));
-            Figure { obj: e.object, page, alt, bbox }
+            Figure { obj: e.object, page, alt, text_truncated: budget.as_ref().is_some_and(|budget| budget.omitted), bbox }
         })
         .collect()
 }

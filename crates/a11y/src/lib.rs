@@ -20,6 +20,7 @@ mod autotag_running;
 mod content;
 mod heading_levels;
 mod headings;
+mod inspection_text;
 mod layout_table;
 mod report;
 mod structure;
@@ -671,7 +672,7 @@ pub fn check(doc: &Document, options: &Options) -> Report {
         };
         if rule.category() == Category::AlternateText && findings.iter().any(|f| f.object.is_some()) {
             let bounds = figure_bounds.get_or_insert_with(|| {
-                alt::figures_with_bounds(doc, false)
+                alt::figures_with_bounds(doc, None)
                     .into_iter()
                     .filter_map(|figure| {
                         let (page, bbox) = (figure.page?, figure.bbox?);
