@@ -14,7 +14,7 @@ pub enum LinkAction {
         zoom: LinkZoom,
     },
     Uri(String),
-    /// Something PdfCraft doesn't edit yet (named destination, JavaScript…): kept as is.
+    /// A diagnostic for an action PdfCraft doesn't edit yet. The PDF action is kept as is.
     Other(String),
 }
 
@@ -164,7 +164,8 @@ fn action_of(doc: &Document, d: &Dict, pages: &[ObjRef], uri_budget: &mut usize)
     if let Some(dest) = d.get(b"Dest") {
         return page_view(dest).unwrap_or_else(|| LinkAction::Other("named destination".into()));
     }
-    let Some(a) = d.get(b"A").map(|a| doc.resolve(a)).and_then(|a| a.as_dict().cloned()) else { return LinkAction::Other("no action".into()) };
+    let action = d.get(b"A").map(|a| doc.resolve(a));
+    let Some(a) = action.as_deref().and_then(Object::as_dict) else { return LinkAction::Other("no action".into()) };
     match a.name(b"S") {
         Some(b"URI") => {
             let uri = a.get(b"URI").map(|u| doc.resolve(u));
@@ -181,7 +182,8 @@ fn action_of(doc: &Document, d: &Dict, pages: &[ObjRef], uri_budget: &mut usize)
             }
         }
         Some(b"GoTo") => a.get(b"D").and_then(page_view).unwrap_or_else(|| LinkAction::Other("named destination".into())),
-        Some(s) => LinkAction::Other(String::from_utf8_lossy(s).into_owned()),
+        // Many distinct links can share one action. Don't copy its name into every listed link.
+        Some(_) => LinkAction::Other("unsupported action".into()),
         None => LinkAction::Other("no action".into()),
     }
 }
