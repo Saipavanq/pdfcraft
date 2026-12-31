@@ -982,6 +982,42 @@ fn page_content_and_annotation_problems_are_found() {
 }
 
 #[test]
+fn field_description_names_are_bounded_without_losing_the_finding() {
+    let mut objs = good();
+    objs[9] = format!("<< /Subtype /Widget /FT /Tx /T ({}) /Rect [20 60 120 80] >>", "long name ".repeat(512));
+    let report = checked(&pdf(&objs, ""), &[Rule::FieldDescriptions]);
+    let result = report.result(Rule::FieldDescriptions).unwrap();
+    assert_eq!(result.status, Status::Failed);
+    let [finding] = result.findings.as_slice() else { panic!("expected one finding") };
+    assert_eq!(finding.values[0], ("{}", "…".into()));
+    assert_eq!(finding.bbox, Some([20.0, 60.0, 120.0, 80.0]));
+}
+
+#[test]
+fn field_description_summary_counts_only_distinct_fields_without_tooltips() {
+    let mut objs = good();
+    let count = MAX_FINDINGS + 2;
+    let start = objs.len() + 1;
+    objs.extend((0..count).map(|i| format!("<< /Subtype /Widget /FT /Tx /T (field {i}) >>")));
+    let described = objs.len() + 1;
+    objs.push(format!("<< /Subtype /Widget /FT /Tx /T (described) /TU {} 0 R >>", described + 1));
+    objs.push("(Description)".into());
+    let annots = (start..=described).chain([start]).map(|i| format!("{i} 0 R")).collect::<Vec<_>>().join(" ");
+    objs[2] = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [{annots}] >>");
+
+    let doc = pdf(&objs, "");
+    let (kept, total) = content::page_rule(&doc, Rule::FieldDescriptions, &pdfcraft_model::pages(&doc), &[0], &Default::default(), false);
+    assert_eq!(total, count);
+    assert_eq!(kept.len(), MAX_FINDINGS);
+    assert_eq!(kept[0].values[0].1, "field 0");
+    assert_eq!(kept[MAX_FINDINGS - 1].values[0].1, format!("field {}", MAX_FINDINGS - 1));
+
+    let report = checked(&doc, &[Rule::FieldDescriptions]);
+    let findings = &report.result(Rule::FieldDescriptions).unwrap().findings;
+    assert_eq!(findings.last().unwrap().message, "… and 2 more");
+}
+
+#[test]
 fn annotation_findings_only_locate_valid_rectangles() {
     let cases = [("[80 40 20 20]", Some([20.0, 20.0, 80.0, 40.0])), ("[20 20 20 40]", None), ("[20 20 80]", None), ("[20 20 80 (bad)]", None)];
     for (rect, expected) in cases {
@@ -2195,6 +2231,7 @@ fn checker_reports_each_untagged_annotation_without_copying_shared_dictionaries(
         "",
     );
     let pages = pdfcraft_model::pages(&doc);
-    let found = content::page_rule(&doc, Rule::TaggedAnnotations, &pages, &[0], &Default::default(), false);
+    let (found, total) = content::page_rule(&doc, Rule::TaggedAnnotations, &pages, &[0], &Default::default(), false);
+    assert_eq!(total, 2);
     assert_eq!(found.len(), 2, "the popup is skipped, each listed text annotation reported");
 }

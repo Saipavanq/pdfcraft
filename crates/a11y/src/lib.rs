@@ -662,11 +662,7 @@ pub fn check(doc: &Document, options: &Options) -> Report {
                 let n = found.len();
                 (found, n)
             }
-            Category::PageContent | Category::Forms => {
-                let found = content::page_rule(doc, rule, &pages, &page_list, &scan, tagged);
-                let n = found.len();
-                (found, n)
-            }
+            Category::PageContent | Category::Forms => content::page_rule(doc, rule, &pages, &page_list, &scan, tagged),
             _ => tree_rules.remove(&rule).unwrap_or_default(),
         };
         if rule.category() == Category::AlternateText && findings.iter().any(|f| f.object.is_some()) {
