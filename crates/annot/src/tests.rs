@@ -2233,7 +2233,7 @@ fn a_locked_group_member_holds_back_no_other_deletion() {
 #[test]
 fn restyling_a_replace_text_pair_restyles_both_members() {
     let mut doc = fixture();
-    let quads = [[100.0, 720.0, 200.0, 720.0, 100.0, 706.0, 200.0, 706.0]];
+    let quads = [[100.0, 720.0, 200.0, 720.0, 100.0, 706.0, 200.0, 706.0], [100.0, 700.0, 180.0, 700.0, 100.0, 686.0, 180.0, 686.0]];
     let red = Style { color: [0.89, 0.13, 0.13], opacity: 1.0, width: 1.0, fill: None, ..Style::default() };
     let tr = TextReplacement {
         page: 0,
@@ -2252,6 +2252,20 @@ fn restyling_a_replace_text_pair_restyles_both_members() {
         list(doc, 0)[i].get(b"C").and_then(|o| o.as_array().cloned()).unwrap().iter().filter_map(Object::as_f64).collect::<Vec<_>>()
     };
     let green = [0.0, 0.5, 0.0];
+
+    // An ordinary two-area strikeout and caret exceed a budget of two, from either part.
+    let mut indirect = doc.clone();
+    let (_, sr) = annot_ref(&mut indirect, 0, s).unwrap();
+    let geometry = indirect.add(num_array(&quads.concat()));
+    indirect.update_dict(sr, |d| d.set(b"QuadPoints".to_vec(), Object::Ref(geometry))).unwrap();
+    let mut indirect = reopen(&indirect);
+    let objects = indirect.object_numbers();
+    for index in [c, s] {
+        let change = StyleChange::new(Some(green), None, None, None);
+        assert!(matches!(super::modify::set_style_with_budget(&mut indirect, 0, index, change, &meta(""), 2), Err(AnnotError::Invalid(_))));
+        assert!(!indirect.is_modified());
+        assert_eq!(indirect.object_numbers(), objects);
+    }
 
     // Restyled through the caret (what a click on either part selects).
     let mut by_caret = doc.clone();

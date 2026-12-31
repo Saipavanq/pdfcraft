@@ -231,7 +231,7 @@ fn replaced_by(doc: &Document, strike: &Object) -> Option<ObjRef> {
     let d = obj.as_dict()?;
     let edit = d.name(b"Subtype") == Some(b"StrikeOut") && d.name(b"IT") == Some(b"StrikeOutTextEdit") && d.name(b"RT") == Some(b"Group");
     let caret = d.reference(b"IRT").filter(|_| edit)?;
-    (annot_dict(doc, caret).name(b"Subtype") == Some(b"Caret")).then_some(caret)
+    (doc.get(caret).as_dict().and_then(|d| d.name(b"Subtype")) == Some(b"Caret")).then_some(caret)
 }
 
 /// Whether the `/Annots` entry `entry` goes with `going` (from [`with_replies_and_popups`]): it is
@@ -1195,14 +1195,37 @@ fn ink_rect_for_width(d: &Dict, old_w: f64, w: f64) -> Option<[f64; 4]> {
 /// the primary, ISO 32000-2 §12.5.6.2), so restyling either the caret or its strikeout restyles
 /// and redraws the other too, in the same edit. The strikeout takes no line width (a text markup
 /// annotation has no border) and neither part has line endings. All or nothing: if one member
-/// can't be restyled, none is.
+/// can't be restyled or the group exceeds its drawing budget, none is.
 pub fn set_style(doc: &mut Document, page: usize, index: usize, change: StyleChange, meta: &Meta) -> Result<(), AnnotError> {
+    // Allow a strikeout as large as a range edit can make, plus its caret.
+    set_style_with_budget(doc, page, index, change, meta, MAX_QUADS + 1)
+}
+
+pub(super) fn set_style_with_budget(
+    doc: &mut Document,
+    page: usize,
+    index: usize,
+    change: StyleChange,
+    meta: &Meta,
+    mut remaining: usize,
+) -> Result<(), AnnotError> {
     // Check the target and every partner before annot_ref can promote an inline target: a
     // refused restyle must not add an object or rewrite /Annots.
     let entry = annots(doc, page_ref(doc, page)?).get(index).cloned().ok_or(AnnotError::NoSuchAnnotation { page, index })?;
-    let target = doc.resolve(&entry).as_dict().cloned().filter(crate::lookup::is_comment_dict).ok_or(AnnotError::NoSuchAnnotation { page, index })?;
-    check_style(doc, &target, &change)?;
+    let target = doc.resolve(&entry);
+    let target = target.as_dict().filter(|d| crate::lookup::is_comment_dict(d)).ok_or(AnnotError::NoSuchAnnotation { page, index })?;
     let others = replace_text_partners(doc, page, &entry)?;
+    if !others.is_empty() {
+        charge_style_work(doc, target, &mut remaining)?;
+        for &o in &others {
+            if !part_unchanged(&partner_change(doc, o, &change))
+                && let Some(d) = doc.get(o).as_dict()
+            {
+                charge_style_work(doc, d, &mut remaining)?;
+            }
+        }
+    }
+    check_style(doc, target, &change)?;
     for &o in &others {
         // A partner the change leaves alone is checked for its lock only, as before.
         unlocked(doc, o)?;
@@ -1232,6 +1255,24 @@ pub fn set_style(doc: &mut Document, page: usize, index: usize, change: StyleCha
     Ok(())
 }
 
+/// Count every redraw, including each use of a shared array. Count raw slots, even malformed
+/// ones, because the appearance builder still scans them. Only resolve the outer array here.
+fn charge_style_work(doc: &Document, d: &Dict, remaining: &mut usize) -> Result<(), AnnotError> {
+    let slots = if d.name(b"Subtype") == Some(b"StrikeOut") {
+        match d.get(b"QuadPoints") {
+            Some(Object::Array(entries)) => entries.len(),
+            Some(value @ Object::Ref(_)) => doc.resolve(value).as_array().map_or(0, Vec::len),
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    *remaining = remaining
+        .checked_sub(slots.div_ceil(8).max(1))
+        .ok_or_else(|| AnnotError::Invalid("the replacement group has too many text areas to restyle".into()))?;
+    Ok(())
+}
+
 /// The other members of the Replace Text proposal `r` belongs to, on `page`: for its caret, the
 /// strikeouts grouped under it; for a strikeout, its caret and any other strikeout under it.
 /// Empty for anything else.
@@ -1253,7 +1294,7 @@ fn replace_text_partners(doc: &Document, page: usize, entry: &Object) -> Result<
 /// What a Replace Text partner `o` takes of `change`: colour and opacity, and line width for
 /// its caret only.
 fn partner_change(doc: &Document, o: ObjRef, change: &StyleChange) -> StyleChange {
-    let caret = annot_dict(doc, o).name(b"Subtype") == Some(b"Caret");
+    let caret = doc.get(o).as_dict().and_then(|d| d.name(b"Subtype")) == Some(b"Caret");
     StyleChange { color: change.color, opacity: change.opacity, width: change.width.filter(|_| caret), endings: None }
 }
 
